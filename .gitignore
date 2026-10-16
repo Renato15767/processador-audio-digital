@@ -1,0 +1,11 @@
+.venv/
+.data/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.tmp/
+.codex_tmp/
+.chart-data-*/
+entrega_parcial_2026-10-16/
+*.pdf
+*.docx

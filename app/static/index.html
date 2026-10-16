@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Laboratório educacional para filtros FIR e IIR e análise espectral de áudio.">
+  <title>Laboratório de Áudio | Processador Digital</title><link rel="stylesheet" href="/static/styles.css?v=20261016-presets">
+</head>
+<body>
+<main class="app-shell">
+  <header class="hero" id="studioTop">
+    <p class="eyebrow">Laboratório de áudio</p><h1>Seu estúdio de áudio</h1>
+    <p>Importe, filtre e compare o sinal original com o resultado.</p>
+    <button class="about-link" type="button" id="openAbout">Sobre o projeto</button>
+  </header>
+
+  <section class="studio-chrome" aria-label="Ferramentas do editor">
+    <div class="menu-strip">
+      <strong>Signal Forge</strong>
+      <button type="button" id="newProject">Arquivo</button>
+      <button type="button" id="saveProject">Salvar projeto</button>
+      <button type="button" id="undoEdit">Desfazer</button>
+      <button type="button" id="redoEdit">Refazer</button>
+      <button type="button" id="cutSelection">Cortar seleção</button>
+      <span class="project-state" id="projectState">Projeto sem título</span>
+    </div>
+    <div class="tool-decks">
+      <div class="transport-deck" aria-label="Transporte principal">
+        <button type="button" id="skipStart" title="Ir ao início">|◀</button>
+        <button type="button" id="playMain" title="Reproduzir" aria-label="Reproduzir">▶</button>
+        <button type="button" id="stopMain" title="Parar">■</button>
+        <button class="record-control" type="button" id="recordAudio" title="Gravar do microfone">●</button>
+        <button type="button" id="skipEnd" title="Ir ao fim">▶|</button>
+      </div>
+      <div class="tool-deck" aria-label="Ferramentas de edição">
+        <button type="button" id="zoomOut" title="Diminuir zoom">−</button>
+        <span id="zoomLabel">100%</span>
+        <button type="button" id="zoomIn" title="Aumentar zoom">＋</button>
+        <button type="button" id="zoomFit" title="Ajustar à janela">Ajustar</button>
+      </div>
+      <div class="selection-deck" aria-label="Seleção de áudio">
+        <label>Início <output id="selectionStart">00:00.000</output></label>
+        <label>Fim <output id="selectionEnd">00:00.000</output></label>
+      </div>
+    </div>
+  </section>
+
+  <div class="audacity-workspace">
+  <aside class="control-column">
+
+  <section class="upload-card" aria-labelledby="uploadTitle">
+    <div class="section-title light"><span class="title-icon" aria-hidden="true">♫</span><div><h2 id="uploadTitle">Comece por um áudio</h2><p>Escolha um arquivo do dispositivo para iniciar o experimento.</p></div></div>
+    <button class="upload-button" type="button" id="openFileButton">Importar arquivo de áudio</button><button type="button" id="openFileTop" hidden>Importar</button>
+    <div class="file-readout" id="fileReadout"><span class="file-icon" aria-hidden="true">ÁUDIO</span><div><strong>Nenhum áudio selecionado</strong><small>WAV PCM, MP3, M4A ou MP4 de áudio · até 30 MB</small></div></div>
+  </section>
+
+  <section class="filter-panel card" id="filterPanel" aria-labelledby="filterTitle">
+    <div class="section-title"><span class="step-number">02</span><div><h2 id="filterTitle">Monte seu filtro</h2><p>Escolha o que deseja preservar ou atenuar no áudio.</p></div></div>
+    <form id="filterForm">
+      <fieldset><legend>Tipo</legend><div class="filter-type-grid" role="group" aria-label="Tipo de filtro">
+        <button type="button" class="filter-type active" data-filter="lowpass"><span class="filter-curve lowpass"></span>Passa-baixa</button>
+        <button type="button" class="filter-type" data-filter="highpass"><span class="filter-curve highpass"></span>Passa-alta</button>
+        <button type="button" class="filter-type" data-filter="bandpass"><span class="filter-curve bandpass"></span>Passa-banda</button>
+      </div></fieldset>
+      <fieldset><legend>Implementação</legend><div class="segment-control">
+        <label><input type="radio" name="implementation" value="FIR" checked><span>FIR<small>Resposta finita</small></span></label>
+        <label><input type="radio" name="implementation" value="IIR"><span>IIR<small>Resposta infinita</small></span></label>
+      </div></fieldset>
+      <div class="parameter-grid">
+        <div class="control-group"><label for="cutoffLow"><span id="cutoffLowLabel">Frequência de corte (Hz)</span><output id="cutoffLowOutput">1.000 Hz</output></label><div class="range-row"><input type="range" id="cutoffLow" min="20" max="20000" value="1000" step="10"><input class="number-input" type="number" id="cutoffLowNumber" min="20" max="20000" value="1000" step="10" aria-label="Frequência de corte em hertz"></div></div>
+        <div class="control-group hidden" id="cutoffHighGroup"><label for="cutoffHigh"><span>Corte superior (Hz)</span><output id="cutoffHighOutput">4.000 Hz</output></label><div class="range-row"><input type="range" id="cutoffHigh" min="30" max="20000" value="4000" step="10"><input class="number-input" type="number" id="cutoffHighNumber" min="30" max="20000" value="4000" step="10" aria-label="Frequência de corte superior em hertz"></div></div>
+        <div class="control-group order-group"><label for="filterOrder"><span>Ordem</span><output id="orderOutput">32</output></label><input type="range" id="filterOrder" min="2" max="512" value="32" step="1"><p id="orderHint">FIR: 2 a 512. O sistema ajusta o número de coeficientes quando necessário.</p></div>
+      </div>
+      <div class="default-presets" aria-labelledby="defaultPresetsTitle">
+        <div class="default-presets-heading"><strong id="defaultPresetsTitle">Presets rápidos</strong><small>Escolha um ponto de partida</small></div>
+        <div class="default-preset-grid">
+          <article class="default-preset-card"><button type="button" data-default-preset="voz-clara"><strong>Voz clara</strong><small>Remove graves indesejados</small></button><span class="preset-help" tabindex="0" role="img" aria-label="Sobre o preset Voz clara" data-tooltip="Aplica um passa-alta IIR em 100 Hz. Ajuda a reduzir vibrações, roncos e ruídos muito graves sem retirar a região principal da voz.">i</span></article>
+          <article class="default-preset-card"><button type="button" data-default-preset="reduzir-chiado"><strong>Reduzir chiado</strong><small>Suaviza agudos intensos</small></button><span class="preset-help" tabindex="0" role="img" aria-label="Sobre o preset Reduzir chiado" data-tooltip="Aplica um passa-baixa IIR em 8.000 Hz. Reduz chiados e brilho excessivo, preservando boa parte da voz e dos instrumentos.">i</span></article>
+          <article class="default-preset-card"><button type="button" data-default-preset="som-abafado"><strong>Som abafado</strong><small>Demonstra o passa-baixa</small></button><span class="preset-help" tabindex="0" role="img" aria-label="Sobre o preset Som abafado" data-tooltip="Aplica um passa-baixa IIR em 4.000 Hz. Remove grande parte dos agudos e deixa evidente o efeito de um filtro passa-baixa.">i</span></article>
+          <article class="default-preset-card"><button type="button" data-default-preset="efeito-telefone"><strong>Efeito telefone</strong><small>Preserva a faixa da fala</small></button><span class="preset-help" tabindex="0" role="img" aria-label="Sobre o preset Efeito telefone" data-tooltip="Aplica um passa-banda IIR entre 300 e 3.400 Hz. Reduz graves e agudos, produzindo um som semelhante ao de telefone ou rádio.">i</span></article>
+        </div>
+      </div>
+      <button class="primary-button" id="applyFilter" type="submit" disabled>Aplicar filtro e analisar áudio</button><p class="form-hint">Importe um arquivo para habilitar o processamento.</p>
+      <div class="preset-box"><div class="section-title compact"><span class="step-number">03</span><div><h3>Salvar configuração</h3><p>Reutilize tipo, cortes e ordem em outro experimento.</p></div></div><div class="preset-row"><input class="preset-name" id="presetName" type="text" maxlength="60" placeholder="Nome do preset" aria-label="Nome do preset"><button class="secondary-button" id="savePresetButton" type="button">Salvar preset</button></div></div>
+    </form>
+  </section>
+
+  </aside>
+  <div class="track-column">
+
+  <section class="editor-panel card" id="resultSection" aria-labelledby="editorTitle">
+    <div class="section-title result-heading"><span class="step-number">04</span><div><h2 id="editorTitle">Compare o resultado</h2><p>Ouça as duas versões e observe as mudanças no sinal.</p></div><div class="timeline-stats" id="audioStats"><span>-- Hz</span><span>-- canal</span><span>--:--</span></div></div>
+    <div class="transport-bar" aria-label="Controles de reprodução"><button class="play-button original" type="button" id="playOriginal" disabled><span aria-hidden="true">▶</span> Ouvir original</button><button class="play-button processed" type="button" id="playProcessed" disabled><span aria-hidden="true">▶</span> Ouvir filtrado</button><button class="stop-button" type="button" id="stopAudio" disabled><span aria-hidden="true">■</span> Parar</button><div class="transport-readout"><span id="transportTime">00:00.000</span><small id="transportLabel">Nenhum áudio carregado</small></div></div>
+    <div class="track-stack" id="dropZone">
+      <article class="audio-track original-track"><div class="track-controls"><span class="track-index">01</span><strong>Original</strong><small id="originalTrackLabel">Aguardando arquivo</small><div class="track-toggles"><button type="button" id="muteOriginal">Mudo</button><button type="button" id="soloOriginal">Solo</button></div><label class="track-slider">Ganho <input type="range" id="originalGain" min="0" max="2" value="1" step="0.05"></label><label class="track-slider">Pan <input type="range" id="originalPan" min="-1" max="1" value="0" step="0.05"></label></div><div class="waveform-wrap" id="originalWaveWrap"><canvas id="originalWaveform" aria-label="Forma de onda do áudio original com escala de tempo"></canvas><div class="selection-overlay" id="selectionOverlay"></div><div class="playback-cursor" id="originalPlayhead" aria-hidden="true" hidden></div><div class="zero-line"></div><span class="channel-label top">L</span><span class="channel-label bottom">R</span></div></article>
+      <article class="audio-track processed-track"><div class="track-controls"><span class="track-index">02</span><strong>Filtrado</strong><small id="processedTrackLabel">Aplique um filtro</small><div class="track-toggles"><button type="button" id="muteProcessed">Mudo</button><button type="button" id="soloProcessed">Solo</button></div><label class="track-slider">Ganho <input type="range" id="processedGain" min="0" max="2" value="1" step="0.05"></label><label class="track-slider">Pan <input type="range" id="processedPan" min="-1" max="1" value="0" step="0.05"></label></div><div class="waveform-wrap" id="processedWaveWrap"><canvas id="processedWaveform" aria-label="Forma de onda do áudio filtrado com escala de tempo"></canvas><div class="playback-cursor" id="processedPlayhead" aria-hidden="true" hidden></div><div class="zero-line"></div><span class="channel-label top">L</span><span class="channel-label bottom">R</span></div></article>
+      <button class="drop-overlay" id="dropOverlay" type="button"><span class="upload-glyph" aria-hidden="true">↑</span><strong>Importe seu áudio para começar</strong><small>Você também pode soltar um WAV ou MP3 aqui</small></button>
+    </div>
+    <section class="spectrum-card" id="spectrumSection" aria-labelledby="spectrumTitle"><div class="spectrum-heading"><div><p class="eyebrow">Domínio da frequência</p><h3 id="spectrumTitle">Comparação FFT</h3></div><div class="legend"><span><i class="legend-line blue"></i>Original</span><span><i class="legend-line amber"></i>Filtrado</span></div></div><div class="spectrum-canvas-wrap"><canvas id="spectrumCanvas" aria-label="Espectro de frequência antes e depois da filtragem"></canvas><div class="spectrum-empty" id="spectrumEmpty">A comparação espectral aparecerá após o processamento.</div></div></section>
+    <div class="processing-summary" id="processingSummary"><span><small>Latência</small><strong>-- ms</strong></span><span><small>Amostragem</small><strong>-- Hz</strong></span><span><small>Canais</small><strong>--</strong></span></div><div class="download-row"><a class="secondary-button disabled" id="downloadProcessed" href="#" download>Baixar áudio filtrado</a></div>
+  </section>
+  </div>
+  </div>
+
+  <section class="library-panel card" id="librarySection" aria-labelledby="libraryTitle">
+    <div class="section-title result-heading"><span class="step-number">05</span><div><h2 id="libraryTitle">Seus experimentos</h2><p>Consulte processamentos e configurações salvas nesta sessão.</p></div><div class="tab-list" role="tablist"><button class="tab active" type="button" role="tab" data-tab="history" aria-selected="true">Experimentos <span id="historyCount">0</span></button><button class="tab" type="button" role="tab" data-tab="presets" aria-selected="false">Presets <span id="presetCount">0</span></button></div></div>
+    <div class="tab-panel active" id="historyPanel" role="tabpanel"><div class="empty-library" id="historyEmpty">Os processamentos desta sessão aparecerão aqui.</div><div class="history-list" id="historyList"></div></div><div class="tab-panel" id="presetsPanel" role="tabpanel" hidden><div class="empty-library" id="presetsEmpty">Salve uma configuração para reutilizá-la.</div><div class="preset-list" id="presetList"></div></div>
+  </section>
+</main>
+
+<nav class="bottom-nav" aria-label="Navegação principal"><button type="button" data-target="studioTop"><span aria-hidden="true">⌂</span>Estúdio</button><button type="button" id="focusSpectrum" data-target="librarySection"><span aria-hidden="true">⌁</span>Experimentos</button><button type="button" id="focusFilters" data-target="filterPanel"><span aria-hidden="true">☷</span>Presets</button></nav>
+<input id="fileInput" type="file" accept="audio/wav,audio/mpeg,audio/mp4,audio/x-m4a,.wav,.mp3,.m4a,.mp4" hidden><audio id="originalAudio" preload="metadata"></audio><audio id="processedAudio" preload="metadata"></audio>
+<dialog id="aboutDialog"><button class="dialog-close" type="button" aria-label="Fechar">×</button><p class="eyebrow">Sobre o projeto</p><h2>Processador Web de Áudio Digital</h2><p>Ferramenta educacional para experimentar filtros FIR e IIR, observar formas de onda e comparar o espectro via FFT.</p><dl><div><dt>Back-end</dt><dd>Python, NumPy e SciPy</dd></div><div><dt>Persistência</dt><dd>SQLite por sessão local</dd></div><div><dt>Formatos</dt><dd>WAV PCM, MP3, M4A ou MP4 de áudio, até 30 MB e 5 minutos</dd></div></dl></dialog>
+<div class="loading-layer" id="loadingLayer" aria-live="polite" hidden><div class="loader-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><strong>Processando o sinal</strong><span>Aplicando o filtro e calculando a FFT…</span></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js?v=20261016-playhead" defer></script>
+</body></html>
