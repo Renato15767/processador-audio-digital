@@ -8,7 +8,6 @@ import soundfile as sf
 from scipy import signal
 from scipy.io import wavfile
 
-from app.config import MAX_DURATION_SECONDS
 
 
 class AudioValidationError(ValueError):
@@ -64,9 +63,6 @@ def read_wav(path: Path) -> tuple[int, np.ndarray, AudioMetadata]:
 
     samples = int(raw.shape[0])
     duration = samples / float(sample_rate)
-    if duration > MAX_DURATION_SECONDS:
-        raise AudioValidationError("O áudio deve ter no máximo 5 minutos de duração.")
-
     data = _pcm_to_float(raw)
     return sample_rate, data, AudioMetadata(sample_rate, channels, duration)
 
@@ -91,8 +87,6 @@ def read_audio(path: Path) -> tuple[int, np.ndarray, AudioMetadata]:
     if channels > 2:
         raise AudioValidationError("A versão atual aceita somente áudio mono ou estéreo.")
     duration = int(data.shape[0]) / float(sample_rate)
-    if duration > MAX_DURATION_SECONDS:
-        raise AudioValidationError("O áudio deve ter no máximo 5 minutos de duração.")
     return int(sample_rate), np.clip(data, -1.0, 1.0), AudioMetadata(int(sample_rate), channels, duration)
 
 

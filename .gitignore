@@ -4,6 +4,7 @@
 __pycache__/
 *.py[cod]
 .tmp/
+.codex-finalizer/
 .codex_tmp/
 .chart-data-*/
 entrega_parcial_2026-10-16/

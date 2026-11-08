@@ -100,3 +100,37 @@ def test_rejects_unsupported_audio_extension() -> None:
             },
         )
         assert response.status_code == 415
+
+
+def test_guitar_processing_returns_downloadable_audio() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/guitar/process",
+            headers=HEADERS,
+            files={"file": ("guitarra.wav", wav_bytes(), "audio/wav")},
+            data={
+                "effects": '[{"type":"overdrive","enabled":true,"drive":0.35,"mix":0.6},{"type":"delay","enabled":true,"time_ms":80,"feedback":0.2,"mix":0.15}]',
+            },
+        )
+        assert response.status_code == 200, response.text
+        job = response.json()["job"]
+        audio = client.get(f"{job['audio_url']}?session_id={SESSION}")
+        assert audio.status_code == 200
+        assert audio.headers["content-type"].startswith("audio/wav")
+
+        history = client.get("/api/guitar/history", headers=HEADERS)
+        assert history.status_code == 200
+        assert any(item["id"] == job["id"] for item in history.json())
+
+        preset = client.post(
+            "/api/guitar/presets",
+            headers=HEADERS,
+            json={"name": "Rock de teste", "effects": [{"type": "distortion", "enabled": True, "drive": 0.7}]},
+        )
+        assert preset.status_code == 200
+        preset_id = preset.json()["id"]
+        presets = client.get("/api/guitar/presets", headers=HEADERS)
+        assert presets.status_code == 200
+        assert presets.json()[0]["name"] == "Rock de teste"
+        assert client.delete(f"/api/guitar/presets/{preset_id}", headers=HEADERS).status_code == 200
+        assert client.delete(f"/api/guitar/history/{job['id']}", headers=HEADERS).status_code == 200

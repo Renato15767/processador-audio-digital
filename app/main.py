@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import time
 import uuid
@@ -21,7 +22,9 @@ from app.audio_processing import (
     spectrum_comparison,
     write_wav,
 )
+from app.guitar_effects import apply_guitar_effects, validate_guitar_effects
 from app.config import (
+    GUITAR_DIR,
     MAX_UPLOAD_BYTES,
     ORIGINAL_DIR,
     PROCESSED_DIR,
@@ -55,6 +58,11 @@ class PresetPayload(BaseModel):
     cutoff_low: float
     cutoff_high: float | None = None
     order: int
+
+
+class GuitarPresetPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    effects: list[dict]
 
 
 def now_iso() -> str:
@@ -187,6 +195,212 @@ async def process_audio(
         raise HTTPException(status_code=500, detail="Falha inesperada ao processar o áudio.") from exc
     finally:
         await file.close()
+
+
+@app.post("/api/guitar/process")
+async def process_guitar_audio(
+    file: Annotated[UploadFile, File()],
+    effects: Annotated[str, Form()],
+    session_id: Annotated[str, Header(alias="X-Session-ID")],
+) -> dict:
+    session_id = require_session(session_id)
+    original_name = Path(file.filename or "guitarra.wav").name
+    original_suffix = Path(original_name).suffix.lower()
+    if original_suffix not in {".wav", ".mp3"}:
+        raise HTTPException(status_code=415, detail="Para a aba Guitarra use WAV ou MP3.")
+    try:
+        effects_config = json.loads(effects)
+        validate_guitar_effects(effects_config)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="A configuração dos efeitos é inválida.") from exc
+    except AudioValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    job_id = uuid.uuid4().hex
+    input_path = ORIGINAL_DIR / f"{job_id}.guitar{original_suffix}"
+    processed_path = GUITAR_DIR / f"{job_id}.wav"
+    size = 0
+    try:
+        with input_path.open("wb") as output:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="O arquivo excede o limite de 30 MB.")
+                output.write(chunk)
+        sample_rate, original, metadata = read_audio(input_path)
+        started = time.perf_counter()
+        processed = apply_guitar_effects(original, sample_rate, effects_config)
+        processing_ms = (time.perf_counter() - started) * 1000.0
+        write_wav(processed_path, sample_rate, processed)
+        created_at = now_iso()
+        with connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO guitar_jobs (
+                    id, session_id, original_name, processed_path, effects_json,
+                    sample_rate, channels, duration_seconds, processing_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    session_id,
+                    original_name,
+                    str(processed_path),
+                    json.dumps(effects_config, separators=(",", ":")),
+                    metadata.sample_rate,
+                    metadata.channels,
+                    round(metadata.duration_seconds, 3),
+                    round(processing_ms, 2),
+                    created_at,
+                ),
+            )
+        return {
+            "job": {
+                "id": job_id,
+                "original_name": original_name,
+                "sample_rate": metadata.sample_rate,
+                "channels": metadata.channels,
+                "duration_seconds": round(metadata.duration_seconds, 3),
+                "processing_ms": round(processing_ms, 2),
+                "created_at": created_at,
+                "audio_url": f"/api/guitar/{job_id}/audio",
+            },
+            "spectrum": spectrum_comparison(original, processed, sample_rate),
+        }
+    except HTTPException:
+        input_path.unlink(missing_ok=True)
+        processed_path.unlink(missing_ok=True)
+        raise
+    except AudioValidationError as exc:
+        input_path.unlink(missing_ok=True)
+        processed_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        input_path.unlink(missing_ok=True)
+        processed_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Falha inesperada ao aplicar os efeitos de guitarra.") from exc
+    finally:
+        input_path.unlink(missing_ok=True)
+        await file.close()
+
+
+@app.get("/api/guitar/{job_id}/audio")
+def get_guitar_audio(job_id: str, session_id: Annotated[str, Query()]) -> FileResponse:
+    session_id = require_session(session_id)
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT original_name, processed_path FROM guitar_jobs WHERE id = ? AND session_id = ?",
+            (job_id, session_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Processamento de guitarra não encontrado.")
+    path = Path(row["processed_path"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo de guitarra não encontrado.")
+    stem = Path(row["original_name"]).stem
+    return FileResponse(path, media_type="audio/wav", filename=f"{stem}-guitarra.wav")
+
+
+@app.get("/api/guitar/history")
+def list_guitar_history(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
+    session_id = require_session(session_id)
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT id, original_name, effects_json, sample_rate, channels, duration_seconds, processing_ms, created_at FROM guitar_jobs WHERE session_id = ? ORDER BY created_at DESC LIMIT 50",
+            (session_id,),
+        ).fetchall()
+    records = []
+    for row in rows:
+        record = dict(row)
+        record["effects"] = json.loads(record.pop("effects_json"))
+        record["audio_url"] = f"/api/guitar/{record['id']}/audio"
+        records.append(record)
+    return records
+
+
+@app.delete("/api/guitar/history/{job_id}")
+def delete_guitar_history(job_id: str, session_id: str = Header(alias="X-Session-ID")) -> dict[str, bool]:
+    session_id = require_session(session_id)
+    with connect() as connection:
+        row = row_to_dict(
+            connection.execute(
+                "SELECT processed_path FROM guitar_jobs WHERE id = ? AND session_id = ?",
+                (job_id, session_id),
+            ).fetchone()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Processamento de guitarra não encontrado.")
+        connection.execute("DELETE FROM guitar_jobs WHERE id = ? AND session_id = ?", (job_id, session_id))
+    Path(row["processed_path"]).unlink(missing_ok=True)
+    return {"deleted": True}
+
+
+@app.get("/api/guitar/presets")
+def list_guitar_presets(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
+    session_id = require_session(session_id)
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT id, name, effects_json, created_at FROM guitar_presets WHERE session_id = ? ORDER BY created_at DESC",
+            (session_id,),
+        ).fetchall()
+    records = []
+    for row in rows:
+        record = dict(row)
+        record["effects"] = json.loads(record.pop("effects_json"))
+        records.append(record)
+    return records
+
+
+@app.post("/api/guitar/presets")
+def save_guitar_preset(payload: GuitarPresetPayload, session_id: str = Header(alias="X-Session-ID")) -> dict:
+    session_id = require_session(session_id)
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Informe um nome para o preset de guitarra.")
+    try:
+        validate_guitar_effects(payload.effects)
+    except AudioValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    record = {
+        "id": uuid.uuid4().hex,
+        "session_id": session_id,
+        "name": name,
+        "effects_json": json.dumps(payload.effects, separators=(",", ":")),
+        "created_at": now_iso(),
+    }
+    with connect() as connection:
+        existing = connection.execute(
+            "SELECT id FROM guitar_presets WHERE session_id = ? AND name = ?",
+            (session_id, name),
+        ).fetchone()
+        if existing:
+            record["id"] = existing["id"]
+            connection.execute(
+                "UPDATE guitar_presets SET effects_json = :effects_json, created_at = :created_at WHERE id = :id AND session_id = :session_id",
+                record,
+            )
+        else:
+            connection.execute(
+                "INSERT INTO guitar_presets (id, session_id, name, effects_json, created_at) VALUES (:id, :session_id, :name, :effects_json, :created_at)",
+                record,
+            )
+    record["effects"] = payload.effects
+    record.pop("effects_json")
+    record.pop("session_id")
+    return record
+
+
+@app.delete("/api/guitar/presets/{preset_id}")
+def delete_guitar_preset(preset_id: str, session_id: str = Header(alias="X-Session-ID")) -> dict[str, bool]:
+    session_id = require_session(session_id)
+    with connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM guitar_presets WHERE id = ? AND session_id = ?",
+            (preset_id, session_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Preset de guitarra não encontrado.")
+    return {"deleted": True}
 
 
 @app.get("/api/history")

@@ -15,8 +15,18 @@ const state = {
   activeAudio: null,
   timer: null,
   zoom: 1,
+  cursorTime: 0,
   selectionStart: 0,
   selectionEnd: 0,
+  guitarCursorTime: 0,
+  guitarSelectionStart: 0,
+  guitarSelectionEnd: 0,
+  guitarActiveAudio: null,
+  guitarTimer: null,
+  guitarMuteOriginal: false,
+  guitarMuteProcessed: false,
+  guitarSoloOriginal: false,
+  guitarSoloProcessed: false,
   undoStack: [],
   redoStack: [],
   recorder: null,
@@ -27,6 +37,9 @@ const state = {
   muteProcessed: false,
   soloOriginal: false,
   soloProcessed: false,
+  guitarJob: null,
+  guitarProcessedBuffer: null,
+  guitarSpectrum: null,
 };
 localStorage.setItem("signal-forge-session", state.sessionId);
 
@@ -37,10 +50,19 @@ const originalAudio = $("#originalAudio");
 const processedAudio = $("#processedAudio");
 const originalCanvas = $("#originalWaveform");
 const processedCanvas = $("#processedWaveform");
+const originalPlayhead = $("#originalPlayhead");
+const processedPlayhead = $("#processedPlayhead");
+const guitarOriginalAudio = $("#guitarOriginalAudio");
+const guitarOriginalPlayhead = $("#guitarOriginalPlayhead");
+const guitarProcessedPlayhead = $("#guitarProcessedPlayhead");
 const spectrumCanvas = $("#spectrumCanvas");
+const guitarOriginalCanvas = $("#guitarOriginalWaveform");
+const guitarProcessedCanvas = $("#guitarProcessedWaveform");
+const guitarSpectrumCanvas = $("#guitarSpectrumCanvas");
 const filterForm = $("#filterForm");
 const loadingLayer = $("#loadingLayer");
 const toast = $("#toast");
+const guitarAudio = $("#guitarAudio");
 
 const DEFAULT_PRESETS = {
   "voz-clara": { name: "Voz clara", filter_type: "highpass", implementation: "IIR", cutoff_low: 100, cutoff_high: null, filter_order: 4 },
@@ -163,12 +185,15 @@ function drawWaveform(canvas, audioBuffer, color) {
   context.shadowBlur = 0;
 }
 
-function drawSpectrum() {
-  const { context, width, height } = prepareCanvas(spectrumCanvas);
+function drawSpectrum(canvas = spectrumCanvas, spectrum = state.spectrum) {
+  const { context, width, height } = prepareCanvas(canvas);
   context.clearRect(0, 0, width, height);
   context.fillStyle = "#0d131c";
   context.fillRect(0, 0, width, height);
-  if (!state.spectrum?.frequencies?.length) return;
+  if (!spectrum?.frequencies?.length) {
+    syncSpectrumEmptyState();
+    return;
+  }
 
   const padding = { left: 45, right: 16, top: 14, bottom: 28 };
   const chartW = width - padding.left - padding.right;
@@ -183,7 +208,7 @@ function drawSpectrum() {
     context.fillText(`${db} dB`, 5, y + 3);
   }
 
-  const maxFrequency = state.spectrum.frequencies.at(-1) || 22050;
+  const maxFrequency = spectrum.frequencies.at(-1) || 22050;
   const ticks = [100, 500, 1000, 5000, 10000, 20000].filter((f) => f <= maxFrequency);
   const xFor = (frequency) => padding.left + (Math.log10(frequency + 1) / Math.log10(maxFrequency + 1)) * chartW;
   for (const frequency of ticks) {
@@ -197,14 +222,98 @@ function drawSpectrum() {
     context.strokeStyle = color;
     context.lineWidth = 1.5;
     values.forEach((value, index) => {
-      const x = xFor(state.spectrum.frequencies[index]);
+      const x = xFor(spectrum.frequencies[index]);
       const y = padding.top + ((0 - Math.max(-120, Math.min(0, value))) / 120) * chartH;
       if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
     });
     context.stroke();
   }
-  line(state.spectrum.original_db, "#28777a");
-  line(state.spectrum.processed_db, "#ffb54a");
+  line(spectrum.original_db, "#28777a");
+  line(spectrum.processed_db, "#ffb54a");
+  syncSpectrumEmptyState();
+}
+
+function syncSpectrumEmptyState() {
+  const mainVisible = Boolean(state.spectrum?.frequencies?.length);
+  const guitarVisible = Boolean(state.guitarSpectrum?.frequencies?.length);
+  const mainEmpty = $("#spectrumEmpty");
+  const guitarEmpty = $("#guitarSpectrumEmpty");
+  mainEmpty.hidden = mainVisible;
+  guitarEmpty.hidden = guitarVisible;
+  mainEmpty.classList.toggle("hidden", mainVisible);
+  guitarEmpty.classList.toggle("hidden", guitarVisible);
+}
+
+function spectrumSeries(buffer, fftSize = 1024) {
+  if (!buffer?.length || !buffer?.sampleRate) return { frequencies: [], db: [] };
+  const windowLength = Math.min(fftSize, buffer.length);
+  const start = Math.max(0, Math.floor((buffer.length - windowLength) / 2));
+  const real = new Float64Array(fftSize);
+  const imag = new Float64Array(fftSize);
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, index) => buffer.getChannelData(index));
+  for (let index = 0; index < windowLength; index += 1) {
+    let sample = 0;
+    const sourceIndex = start + index;
+    for (const channel of channels) sample += channel[sourceIndex] / channels.length;
+    real[index] = sample * (0.5 - 0.5 * Math.cos((2 * Math.PI * index) / Math.max(1, windowLength - 1)));
+  }
+  for (let index = 1, j = 0; index < fftSize; index += 1) {
+    let bit = fftSize >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (index < j) {
+      const realValue = real[index];
+      real[index] = real[j];
+      real[j] = realValue;
+      const imagValue = imag[index];
+      imag[index] = imag[j];
+      imag[j] = imagValue;
+    }
+  }
+  for (let size = 2; size <= fftSize; size <<= 1) {
+    const angle = (-2 * Math.PI) / size;
+    const stepReal = Math.cos(angle);
+    const stepImag = Math.sin(angle);
+    for (let offset = 0; offset < fftSize; offset += size) {
+      let factorReal = 1;
+      let factorImag = 0;
+      const half = size >> 1;
+      for (let index = 0; index < half; index += 1) {
+        const even = offset + index;
+        const odd = even + half;
+        const oddReal = real[odd] * factorReal - imag[odd] * factorImag;
+        const oddImag = real[odd] * factorImag + imag[odd] * factorReal;
+        real[odd] = real[even] - oddReal;
+        imag[odd] = imag[even] - oddImag;
+        real[even] += oddReal;
+        imag[even] += oddImag;
+        const nextFactorReal = factorReal * stepReal - factorImag * stepImag;
+        factorImag = factorReal * stepImag + factorImag * stepReal;
+        factorReal = nextFactorReal;
+      }
+    }
+  }
+  const count = fftSize / 2;
+  const frequencies = [];
+  const db = [];
+  for (let index = 0; index < count; index += 1) {
+    frequencies.push((index * buffer.sampleRate) / fftSize);
+    const magnitude = Math.sqrt(real[index] ** 2 + imag[index] ** 2) / fftSize;
+    db.push(20 * Math.log10(Math.max(magnitude, 1e-8)));
+  }
+  return { frequencies, db };
+}
+
+function buildSpectrum(originalBuffer, processedBuffer) {
+  if (!originalBuffer || !processedBuffer) return null;
+  const original = spectrumSeries(originalBuffer);
+  const processed = spectrumSeries(processedBuffer, original.frequencies.length * 2);
+  const count = Math.min(original.frequencies.length, processed.db.length);
+  return {
+    frequencies: original.frequencies.slice(0, count),
+    original_db: original.db.slice(0, count),
+    processed_db: processed.db.slice(0, count),
+  };
 }
 
 function updateTransportButtons() {
@@ -220,19 +329,27 @@ function updateMainPlayButton() {
   button.title = playing ? "Pausar" : "Reproduzir";
   button.setAttribute("aria-label", button.title);
   button.classList.toggle("active", playing);
+  const originalPlaying = state.activeAudio === originalAudio && playing;
+  const processedPlaying = state.activeAudio === processedAudio && playing;
+  $("#playOriginal").innerHTML = `<span aria-hidden="true">${originalPlaying ? "Ⅱ" : "▶"}</span> ${originalPlaying ? "Pausar original" : "Ouvir original"}`;
+  $("#playProcessed").innerHTML = `<span aria-hidden="true">${processedPlaying ? "Ⅱ" : "▶"}</span> ${processedPlaying ? "Pausar filtrado" : "Ouvir filtrado"}`;
 }
 
-function updatePlaybackCursor(time = 0, duration = state.activeAudio?.duration || state.originalBuffer?.duration || 0, follow = false) {
+function updatePlaybackCursor(time = state.cursorTime, duration = state.activeAudio?.duration || state.originalBuffer?.duration || 0, follow = false) {
+  state.cursorTime = Math.max(0, Number(time) || 0);
   const tracks = [
-    { wrap: $("#originalWaveWrap"), canvas: originalCanvas, cursor: $("#originalPlayhead"), ready: Boolean(state.originalBuffer) },
-    { wrap: $("#processedWaveWrap"), canvas: processedCanvas, cursor: $("#processedPlayhead"), ready: Boolean(state.processedBuffer) },
+    { wrap: $("#originalWaveWrap"), canvas: originalCanvas, cursor: originalPlayhead, ready: Boolean(state.originalBuffer), duration: originalAudio.duration || state.originalBuffer?.duration || duration },
+    { wrap: $("#processedWaveWrap"), canvas: processedCanvas, cursor: processedPlayhead, ready: Boolean(state.processedBuffer), duration: processedAudio.duration || state.processedBuffer?.duration || duration },
   ];
-  tracks.forEach(({ wrap, canvas, cursor, ready }) => {
-    cursor.hidden = !ready || !duration;
-    if (!ready || !duration) return;
+  tracks.forEach(({ wrap, canvas, cursor, ready, duration: trackDuration }) => {
+    cursor.hidden = !ready || !trackDuration;
+    if (!ready || !trackDuration) return;
     const canvasWidth = canvas.getBoundingClientRect().width;
-    const x = Math.max(0, Math.min(canvasWidth, (time / duration) * canvasWidth));
+    const clampedTime = Math.max(0, Math.min(trackDuration, state.cursorTime));
+    const x = Math.max(0, Math.min(canvasWidth, (clampedTime / trackDuration) * canvasWidth));
     cursor.style.left = `${x}px`;
+    cursor.setAttribute("aria-valuemax", String(trackDuration));
+    cursor.setAttribute("aria-valuenow", String(clampedTime));
     if (follow && (x < wrap.scrollLeft + 16 || x > wrap.scrollLeft + wrap.clientWidth - 24)) {
       wrap.scrollLeft = Math.max(0, x - wrap.clientWidth * .25);
     }
@@ -241,7 +358,7 @@ function updatePlaybackCursor(time = 0, duration = state.activeAudio?.duration |
 
 function updatePlaybackPosition(follow = false) {
   const audio = state.activeAudio;
-  const time = audio?.currentTime || 0;
+  const time = audio ? audio.currentTime : state.cursorTime;
   $("#transportTime").textContent = formatDuration(time);
   updatePlaybackCursor(time, audio?.duration || state.originalBuffer?.duration || 0, follow);
   updateMainPlayButton();
@@ -250,6 +367,7 @@ function updatePlaybackPosition(follow = false) {
 function stopPlayback() {
   [originalAudio, processedAudio].forEach((audio) => { audio.pause(); audio.currentTime = 0; });
   state.activeAudio = null;
+  state.cursorTime = 0;
   clearInterval(state.timer);
   $("#transportTime").textContent = "00:00.000";
   updatePlaybackCursor(0, state.originalBuffer?.duration || 0);
@@ -257,9 +375,17 @@ function stopPlayback() {
 }
 
 function playAudio(audio, label) {
+  if (!audio?.src) return;
+  if (state.activeAudio === audio && !audio.paused && !audio.ended) {
+    audio.pause();
+    updateMainPlayButton();
+    return;
+  }
   [originalAudio, processedAudio].filter((item) => item !== audio).forEach((item) => item.pause());
   state.activeAudio = audio;
   $("#transportLabel").textContent = label;
+  const hasSelection = state.selectionEnd > state.selectionStart;
+  if (audio.ended || (hasSelection && audio.currentTime >= state.selectionEnd - 0.001) || (!hasSelection && audio.currentTime <= 0.001)) audio.currentTime = hasSelection ? state.selectionStart : 0;
   const original = audio === originalAudio;
   const graph = getAudioGraph(audio, original ? "#originalGain" : "#processedGain", original ? "#originalPan" : "#processedPan");
   graph.gain.gain.value = Number($(original ? "#originalGain" : "#processedGain").value);
@@ -269,41 +395,65 @@ function playAudio(audio, label) {
   clearInterval(state.timer);
   state.timer = setInterval(() => {
     updatePlaybackPosition(true);
-    if (audio.ended) { clearInterval(state.timer); updateMainPlayButton(); }
+    const activeSelection = state.selectionEnd > state.selectionStart;
+    if (activeSelection && audio.currentTime >= state.selectionEnd) {
+      audio.pause();
+      audio.currentTime = state.selectionEnd;
+      updatePlaybackPosition(true);
+      clearInterval(state.timer);
+    } else if (audio.ended) {
+      clearInterval(state.timer);
+    }
+    updateMainPlayButton();
   }, 45);
   updateMainPlayButton();
 }
 
-async function loadFile(file) {
+async function loadFile(file, allowEditedOversize = false) {
   if (!file) return;
   if (!/\.(wav|mp3|m4a|mp4)$/i.test(file.name)) {
     notify("Selecione um arquivo WAV PCM, MP3, M4A ou MP4 de áudio.", "error");
     return;
   }
-  if (file.size > 30 * 1024 * 1024) {
+  if (!allowEditedOversize && file.size > 30 * 1024 * 1024) {
     notify("O arquivo excede o limite de 30 MB.", "error");
     return;
   }
   try {
     stopPlayback();
+    stopGuitarPlayback();
     state.file = file;
     state.originalBuffer = await decodeBlob(file);
     const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
     const isMp4Container = String.fromCharCode(...header.slice(4, 8)) === "ftyp" || /\.(m4a|mp4)$/i.test(file.name);
     state.uploadFile = isMp4Container ? fileFromBuffer(state.originalBuffer, file.name, true) : file;
-    if (state.uploadFile.size > 30 * 1024 * 1024) {
+    if (!allowEditedOversize && state.uploadFile.size > 30 * 1024 * 1024) {
       throw new Error("O áudio convertido excede o limite de 30 MB.");
     }
     state.processedBuffer = null;
     state.spectrum = null;
     state.currentJob = null;
+    state.guitarJob = null;
+    state.guitarProcessedBuffer = null;
+    state.guitarSpectrum = null;
+    state.cursorTime = 0;
+    state.guitarCursorTime = 0;
     state.selectionStart = 0;
     state.selectionEnd = 0;
+    state.guitarSelectionStart = 0;
+    state.guitarSelectionEnd = 0;
     originalAudio.src = URL.createObjectURL(file);
+    guitarOriginalAudio.src = originalAudio.src;
+    guitarOriginalAudio.load();
     processedAudio.removeAttribute("src");
     processedAudio.load();
     dropOverlay.classList.add("hidden");
     $("#applyFilter").disabled = false;
+    $("#applyGuitar").disabled = false;
+    $("#guitarHint").textContent = "Áudio pronto para receber os efeitos.";
+    $("#guitarResult").hidden = true;
+    guitarAudio.removeAttribute("src");
+    guitarAudio.load();
     $("#downloadProcessed").classList.add("disabled");
     $("#spectrumEmpty").classList.remove("hidden");
     const format = isMp4Container ? "M4A" : file.name.toLowerCase().endsWith(".mp3") ? "MP3" : "WAV";
@@ -319,10 +469,19 @@ async function loadFile(file) {
     [$("#cutoffLow"), $("#cutoffLowNumber"), $("#cutoffHigh"), $("#cutoffHighNumber")].forEach((element) => { element.max = nyquist; });
     drawWaveform(originalCanvas, state.originalBuffer, "#28777a");
     drawWaveform(processedCanvas, null, "#ffb54a");
-    updatePlaybackCursor(0, state.originalBuffer.duration);
-    drawSpectrum();
+  drawWaveform(guitarOriginalCanvas, state.originalBuffer, "#28777a");
+  drawWaveform(guitarProcessedCanvas, null, "#ffb54a");
+  updatePlaybackCursor(0, state.originalBuffer.duration);
+  drawSpectrum();
+  drawSpectrum(guitarSpectrumCanvas, null);
+  syncSpectrumEmptyState();
+    $("#guitarFileStatus").textContent = `${file.name} pronto para efeitos`;
+    $("#guitarOriginalTrackLabel").textContent = file.name;
+    $("#guitarProcessedTrackLabel").textContent = "Aplique os efeitos";
     updateTransportButtons();
+    updateGuitarTransportButtons();
     updateSelectionDisplay();
+    updateGuitarSelectionDisplay();
   } catch (error) {
     state.uploadFile = null;
     notify(error.message || "O navegador não conseguiu decodificar o áudio. Verifique se o arquivo está íntegro.", "error");
@@ -360,9 +519,10 @@ async function submitFilter(event) {
     state.processedBuffer = await decodeBlob(processedBlob);
     processedAudio.src = processedUrl;
     drawWaveform(processedCanvas, state.processedBuffer, "#ffb54a");
-    updatePlaybackCursor(0, state.originalBuffer?.duration || state.processedBuffer.duration);
+    updatePlaybackCursor(state.cursorTime, state.originalBuffer?.duration || state.processedBuffer.duration);
+    updateSelectionDisplay();
     drawSpectrum();
-    $("#spectrumEmpty").classList.add("hidden");
+    syncSpectrumEmptyState();
     $("#processedTrackLabel").textContent = `${config.implementation} · ${filterLabel(config.filter_type)}`;
     $("#downloadProcessed").href = appendSession(result.job.processed_url, true);
     $("#downloadProcessed").classList.remove("disabled");
@@ -375,6 +535,346 @@ async function submitFilter(event) {
   } finally {
     loadingLayer.hidden = true;
   }
+}
+
+function guitarPercent(value) {
+  return `${Math.round(Number(value) * 100)}%`;
+}
+
+function guitarDecimal(value) {
+  return Number(value).toLocaleString("pt-BR", { maximumFractionDigits: 2 });
+}
+
+function updateGuitarOutputs() {
+  $("#guitarOverdriveDriveOutput").textContent = guitarPercent($("#guitarOverdriveDrive").value);
+  $("#guitarOverdriveToneOutput").textContent = guitarPercent($("#guitarOverdriveTone").value);
+  $("#guitarOverdriveMixOutput").textContent = guitarPercent($("#guitarOverdriveMix").value);
+  $("#guitarDistortionDriveOutput").textContent = guitarPercent($("#guitarDistortionDrive").value);
+  $("#guitarDistortionToneOutput").textContent = guitarPercent($("#guitarDistortionTone").value);
+  $("#guitarDistortionMixOutput").textContent = guitarPercent($("#guitarDistortionMix").value);
+  $("#guitarDelayTimeOutput").textContent = `${Math.round(Number($("#guitarDelayTime").value))} ms`;
+  $("#guitarDelayFeedbackOutput").textContent = guitarPercent($("#guitarDelayFeedback").value);
+  $("#guitarDelayMixOutput").textContent = guitarPercent($("#guitarDelayMix").value);
+  $("#guitarReverbSizeOutput").textContent = guitarPercent($("#guitarReverbSize").value);
+  $("#guitarReverbDampingOutput").textContent = guitarPercent($("#guitarReverbDamping").value);
+  $("#guitarReverbMixOutput").textContent = guitarPercent($("#guitarReverbMix").value);
+  $("#guitarChorusRateOutput").textContent = `${guitarDecimal($("#guitarChorusRate").value)} Hz`;
+  $("#guitarChorusDepthOutput").textContent = `${guitarDecimal($("#guitarChorusDepth").value)} ms`;
+  $("#guitarChorusMixOutput").textContent = guitarPercent($("#guitarChorusMix").value);
+  $("#guitarWahPositionOutput").textContent = guitarPercent($("#guitarWahPosition").value);
+  $("#guitarWahRateOutput").textContent = `${guitarDecimal($("#guitarWahRate").value)} Hz`;
+  $("#guitarWahResonanceOutput").textContent = guitarPercent($("#guitarWahResonance").value);
+  $("#guitarWahMixOutput").textContent = guitarPercent($("#guitarWahMix").value);
+}
+
+function guitarEffectEnabled(type) {
+  return !$(`[data-guitar-effect='${type}']`).classList.contains("bypassed");
+}
+
+function guitarConfig() {
+  return [
+    { type: "overdrive", enabled: guitarEffectEnabled("overdrive"), drive: Number($("#guitarOverdriveDrive").value), tone: Number($("#guitarOverdriveTone").value), mix: Number($("#guitarOverdriveMix").value), level: 0.85 },
+    { type: "distortion", enabled: guitarEffectEnabled("distortion"), drive: Number($("#guitarDistortionDrive").value), tone: Number($("#guitarDistortionTone").value), mix: Number($("#guitarDistortionMix").value), level: 0.85 },
+    { type: "delay", enabled: guitarEffectEnabled("delay"), time_ms: Number($("#guitarDelayTime").value), feedback: Number($("#guitarDelayFeedback").value), mix: Number($("#guitarDelayMix").value) },
+    { type: "reverb", enabled: guitarEffectEnabled("reverb"), size: Number($("#guitarReverbSize").value), damping: Number($("#guitarReverbDamping").value), mix: Number($("#guitarReverbMix").value) },
+    { type: "chorus", enabled: guitarEffectEnabled("chorus"), rate_hz: Number($("#guitarChorusRate").value), depth_ms: Number($("#guitarChorusDepth").value), mix: Number($("#guitarChorusMix").value) },
+    { type: "wah", enabled: guitarEffectEnabled("wah"), position: Number($("#guitarWahPosition").value), rate_hz: Number($("#guitarWahRate").value), resonance: Number($("#guitarWahResonance").value), mix: Number($("#guitarWahMix").value) },
+  ];
+}
+
+function setGuitarValues(values) {
+  Object.entries(values).forEach(([id, value]) => { const input = $(`#${id}`); if (input) input.value = value; });
+  updateGuitarOutputs();
+}
+
+function setAllGuitarEffectsEnabled(enabled) {
+  $$("[data-guitar-effect]").forEach((card) => {
+    card.classList.toggle("bypassed", !enabled);
+    const button = card.querySelector("[data-guitar-toggle]");
+    button.textContent = enabled ? "Ativo" : "Bypass";
+    button.setAttribute("aria-pressed", String(enabled));
+  });
+}
+
+function setGuitarEffectEnabled(type, enabled) {
+  const card = $(`[data-guitar-effect='${type}']`);
+  if (!card) return;
+  card.classList.toggle("bypassed", !enabled);
+  const button = card.querySelector("[data-guitar-toggle]");
+  button.textContent = enabled ? "Ativo" : "Bypass";
+  button.setAttribute("aria-pressed", String(enabled));
+}
+
+function applyGuitarPreset(name) {
+  setAllGuitarEffectsEnabled(true);
+  if (name === "rock") {
+    setGuitarValues({ guitarOverdriveDrive: 0.18, guitarOverdriveTone: 0.58, guitarOverdriveMix: 0.15, guitarDistortionDrive: 0.72, guitarDistortionTone: 0.58, guitarDistortionMix: 0.9, guitarDelayTime: 170, guitarDelayFeedback: 0.28, guitarDelayMix: 0.2, guitarReverbSize: 0.35, guitarReverbDamping: 0.42, guitarReverbMix: 0.16, guitarChorusRate: 0.35, guitarChorusDepth: 3, guitarChorusMix: 0.08, guitarWahPosition: 0.5, guitarWahRate: 0, guitarWahResonance: 0.5, guitarWahMix: 0 });
+    setGuitarEffectEnabled("overdrive", false);
+  } else if (name === "ambient") {
+    setGuitarValues({ guitarOverdriveDrive: 0.18, guitarOverdriveTone: 0.68, guitarOverdriveMix: 0.25, guitarDistortionDrive: 0.5, guitarDistortionTone: 0.55, guitarDistortionMix: 0.2, guitarDelayTime: 460, guitarDelayFeedback: 0.52, guitarDelayMix: 0.42, guitarReverbSize: 0.82, guitarReverbDamping: 0.2, guitarReverbMix: 0.58, guitarChorusRate: 0.55, guitarChorusDepth: 11, guitarChorusMix: 0.32, guitarWahPosition: 0.5, guitarWahRate: 0, guitarWahResonance: 0.5, guitarWahMix: 0 });
+    setGuitarEffectEnabled("distortion", false);
+  } else {
+    setGuitarValues({ guitarOverdriveDrive: 0.08, guitarOverdriveTone: 0.72, guitarOverdriveMix: 0.12, guitarDistortionDrive: 0.35, guitarDistortionTone: 0.65, guitarDistortionMix: 0.1, guitarDelayTime: 260, guitarDelayFeedback: 0.18, guitarDelayMix: 0.18, guitarReverbSize: 0.45, guitarReverbDamping: 0.38, guitarReverbMix: 0.24, guitarChorusRate: 0.8, guitarChorusDepth: 8, guitarChorusMix: 0.42, guitarWahPosition: 0.5, guitarWahRate: 0, guitarWahResonance: 0.55, guitarWahMix: 0 });
+    setGuitarEffectEnabled("distortion", false);
+  }
+  notify("Preset de guitarra carregado.");
+}
+
+async function submitGuitar() {
+  if (!state.uploadFile) {
+    notify("Importe ou grave um áudio antes de aplicar os efeitos.", "error");
+    return;
+  }
+  const body = new FormData();
+  body.append("file", state.uploadFile, state.file?.name || "guitarra.wav");
+  body.append("effects", JSON.stringify(guitarConfig()));
+  loadingLayer.hidden = false;
+  try {
+    const result = await api("/api/guitar/process", { method: "POST", headers: apiHeaders(), body });
+    state.guitarJob = result.job;
+    const audioUrl = appendSession(result.job.audio_url);
+    guitarAudio.src = audioUrl;
+    const processedBlob = await fetch(audioUrl).then((response) => response.blob());
+    state.guitarProcessedBuffer = await decodeBlob(processedBlob);
+    state.guitarSpectrum = result.spectrum;
+    drawWaveform(guitarOriginalCanvas, state.originalBuffer, "#28777a");
+    drawWaveform(guitarProcessedCanvas, state.guitarProcessedBuffer, "#ffb54a");
+    updateGuitarPlaybackCursor(state.guitarCursorTime);
+    updateGuitarSelectionDisplay();
+    drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
+    syncSpectrumEmptyState();
+    $("#downloadGuitar").href = appendSession(result.job.audio_url, true);
+    $("#guitarResultLabel").textContent = `Resultado · ${result.job.processing_ms} ms · ${result.job.sample_rate.toLocaleString("pt-BR")} Hz`;
+    $("#guitarProcessedTrackLabel").textContent = "Efeitos aplicados";
+    $("#guitarResult").hidden = false;
+    updateGuitarTransportButtons();
+    $("#guitarFileStatus").textContent = `${state.file?.name || "Áudio"} processado com efeitos`;
+    await loadGuitarHistory();
+    notify("Efeitos de guitarra aplicados.");
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    loadingLayer.hidden = true;
+  }
+}
+
+function updateGuitarTrackControlOutputs() {
+  ["original", "processed"].forEach((track) => {
+    const gain = Number($(`#guitar${track[0].toUpperCase() + track.slice(1)}Gain`).value);
+    const pan = Number($(`#guitar${track[0].toUpperCase() + track.slice(1)}Pan`).value);
+    $(`#guitar${track[0].toUpperCase() + track.slice(1)}GainValue`).value = String(Math.round(gain * 100));
+    $(`#guitar${track[0].toUpperCase() + track.slice(1)}PanValue`).value = String(Math.round(pan * 100));
+  });
+}
+
+function updateGuitarTrackMix() {
+  const originalMuted = state.guitarMuteOriginal || (state.guitarSoloProcessed && !state.guitarSoloOriginal);
+  const processedMuted = state.guitarMuteProcessed || (state.guitarSoloOriginal && !state.guitarSoloProcessed);
+  guitarOriginalAudio.muted = originalMuted;
+  guitarAudio.muted = processedMuted;
+  $("#muteGuitarOriginal").classList.toggle("active", state.guitarMuteOriginal);
+  $("#muteGuitarProcessed").classList.toggle("active", state.guitarMuteProcessed);
+  $("#soloGuitarOriginal").classList.toggle("active", state.guitarSoloOriginal);
+  $("#soloGuitarProcessed").classList.toggle("active", state.guitarSoloProcessed);
+}
+
+function updateGuitarPlaybackButtons() {
+  const playing = Boolean(state.guitarActiveAudio && !state.guitarActiveAudio.paused && !state.guitarActiveAudio.ended);
+  const originalPlaying = state.guitarActiveAudio === guitarOriginalAudio && playing;
+  const processedPlaying = state.guitarActiveAudio === guitarAudio && playing;
+  $("#playGuitarOriginal").innerHTML = `<span aria-hidden="true">${originalPlaying ? "Ⅱ" : "▶"}</span> ${originalPlaying ? "Pausar original" : "Ouvir original"}`;
+  $("#playGuitarProcessed").innerHTML = `<span aria-hidden="true">${processedPlaying ? "Ⅱ" : "▶"}</span> ${processedPlaying ? "Pausar processada" : "Ouvir processada"}`;
+}
+
+function updateGuitarTransportButtons() {
+  $("#playGuitarOriginal").disabled = !guitarOriginalAudio.src;
+  $("#playGuitarProcessed").disabled = !guitarAudio.src;
+  $("#stopGuitarAudio").disabled = !guitarOriginalAudio.src && !guitarAudio.src;
+}
+
+function updateGuitarPlaybackCursor(time = state.guitarCursorTime, follow = false) {
+  state.guitarCursorTime = Math.max(0, Number(time) || 0);
+  const tracks = [
+    { wrap: $("#guitarOriginalWaveWrap"), canvas: guitarOriginalCanvas, cursor: guitarOriginalPlayhead, ready: Boolean(state.originalBuffer), duration: guitarOriginalAudio.duration || state.originalBuffer?.duration || 0 },
+    { wrap: $("#guitarProcessedWaveWrap"), canvas: guitarProcessedCanvas, cursor: guitarProcessedPlayhead, ready: Boolean(state.guitarProcessedBuffer), duration: guitarAudio.duration || state.guitarProcessedBuffer?.duration || 0 },
+  ];
+  tracks.forEach(({ wrap, canvas, cursor, ready, duration }) => {
+    cursor.hidden = !ready || !duration;
+    if (!ready || !duration) return;
+    const width = canvas.getBoundingClientRect().width;
+    const clampedTime = Math.max(0, Math.min(duration, state.guitarCursorTime));
+    const x = Math.max(0, Math.min(width, (clampedTime / duration) * width));
+    cursor.style.left = `${x}px`;
+    cursor.setAttribute("aria-valuemax", String(duration));
+    cursor.setAttribute("aria-valuenow", String(clampedTime));
+    if (follow && (x < wrap.scrollLeft + 16 || x > wrap.scrollLeft + wrap.clientWidth - 24)) wrap.scrollLeft = Math.max(0, x - wrap.clientWidth * .25);
+  });
+}
+
+function updateGuitarPlaybackPosition(follow = false) {
+  const audio = state.guitarActiveAudio;
+  const time = audio ? audio.currentTime : state.guitarCursorTime;
+  $("#guitarTransportTime").textContent = formatDuration(time);
+  updateGuitarPlaybackCursor(time, follow);
+  updateGuitarPlaybackButtons();
+}
+
+function seekGuitarToTime(time) {
+  const duration = Math.max(guitarOriginalAudio.duration || 0, guitarAudio.duration || 0, state.originalBuffer?.duration || 0, state.guitarProcessedBuffer?.duration || 0);
+  const nextTime = Math.max(0, Math.min(duration || 0, Number(time) || 0));
+  state.guitarCursorTime = nextTime;
+  [guitarOriginalAudio, guitarAudio].forEach((audio) => { if (audio.duration) audio.currentTime = Math.min(nextTime, audio.duration); });
+  $("#guitarTransportTime").textContent = formatDuration(nextTime);
+  updateGuitarPlaybackCursor(nextTime);
+}
+
+function stopGuitarPlayback() {
+  [guitarOriginalAudio, guitarAudio].forEach((audio) => { audio.pause(); audio.currentTime = 0; });
+  state.guitarActiveAudio = null;
+  state.guitarCursorTime = 0;
+  clearInterval(state.guitarTimer);
+  $("#guitarTransportTime").textContent = "00:00.000";
+  updateGuitarPlaybackCursor(0);
+  updateGuitarPlaybackButtons();
+}
+
+function playGuitarAudio(audio, label) {
+  if (!audio?.src) return;
+  if (state.guitarActiveAudio === audio && !audio.paused && !audio.ended) {
+    audio.pause();
+    updateGuitarPlaybackButtons();
+    return;
+  }
+  [guitarOriginalAudio, guitarAudio].filter((item) => item !== audio).forEach((item) => item.pause());
+  originalAudio.pause();
+  processedAudio.pause();
+  state.guitarActiveAudio = audio;
+  $("#guitarTransportLabel").textContent = label;
+  const hasSelection = state.guitarSelectionEnd > state.guitarSelectionStart;
+  if (audio.ended || (hasSelection && audio.currentTime >= state.guitarSelectionEnd - 0.001) || (!hasSelection && audio.currentTime <= 0.001)) audio.currentTime = hasSelection ? state.guitarSelectionStart : 0;
+  const original = audio === guitarOriginalAudio;
+  const graph = getAudioGraph(audio, original ? "#guitarOriginalGain" : "#guitarProcessedGain", original ? "#guitarOriginalPan" : "#guitarProcessedPan");
+  graph.gain.gain.value = Number($(original ? "#guitarOriginalGain" : "#guitarProcessedGain").value);
+  graph.pan.pan.value = Number($(original ? "#guitarOriginalPan" : "#guitarProcessedPan").value);
+  updateGuitarTrackMix();
+  state.audioContext.resume();
+  audio.play().catch(() => notify("O navegador bloqueou a reprodução da guitarra.", "error"));
+  clearInterval(state.guitarTimer);
+  state.guitarTimer = setInterval(() => {
+    updateGuitarPlaybackPosition(true);
+    const activeSelection = state.guitarSelectionEnd > state.guitarSelectionStart;
+    if (activeSelection && audio.currentTime >= state.guitarSelectionEnd) {
+      audio.pause();
+      audio.currentTime = state.guitarSelectionEnd;
+      updateGuitarPlaybackPosition(true);
+      clearInterval(state.guitarTimer);
+    } else if (audio.ended) clearInterval(state.guitarTimer);
+    updateGuitarPlaybackButtons();
+  }, 45);
+  updateGuitarPlaybackButtons();
+}
+
+function updateGuitarSelectionDisplay() {
+  const tracks = [
+    { overlay: $("#guitarSelectionOverlay"), canvas: guitarOriginalCanvas, duration: state.originalBuffer?.duration || 0 },
+    { overlay: $("#guitarProcessedSelectionOverlay"), canvas: guitarProcessedCanvas, duration: state.guitarProcessedBuffer?.duration || state.originalBuffer?.duration || 0 },
+  ];
+  tracks.forEach(({ overlay, canvas, duration }) => {
+    if (!overlay) return;
+    if (!duration || state.guitarSelectionEnd <= state.guitarSelectionStart) {
+      overlay.style.left = "0";
+      overlay.style.width = "0";
+      return;
+    }
+    const width = canvas.getBoundingClientRect().width;
+    overlay.style.left = `${(state.guitarSelectionStart / duration) * width}px`;
+    overlay.style.width = `${((state.guitarSelectionEnd - state.guitarSelectionStart) / duration) * width}px`;
+  });
+}
+
+function bindGuitarWaveInteractions() {
+  let selectionPointer = null;
+  const selectionTime = (event, canvas, buffer) => {
+    if (!buffer) return 0;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = rect.width ? (event.clientX - rect.left) / rect.width : 0;
+    return Math.max(0, Math.min(buffer.duration, ratio * buffer.duration));
+  };
+  const begin = (event, canvas, wrap, buffer) => {
+    if (!buffer) return;
+    selectionPointer = { canvas, wrap, pointerId: event.pointerId, anchor: selectionTime(event, canvas, buffer), moved: false };
+    canvas.setPointerCapture(event.pointerId);
+    wrap.classList.add("selecting");
+    state.guitarSelectionStart = selectionPointer.anchor;
+    state.guitarSelectionEnd = selectionPointer.anchor;
+    updateGuitarSelectionDisplay();
+  };
+  const move = (event, buffer) => {
+    if (!selectionPointer || selectionPointer.pointerId !== event.pointerId) return;
+    const time = selectionTime(event, selectionPointer.canvas, buffer);
+    if (Math.abs(time - selectionPointer.anchor) > 0.01) selectionPointer.moved = true;
+    if (!selectionPointer.moved) return;
+    state.guitarSelectionStart = Math.min(selectionPointer.anchor, time);
+    state.guitarSelectionEnd = Math.max(selectionPointer.anchor, time);
+    updateGuitarSelectionDisplay();
+  };
+  const end = (event, buffer) => {
+    if (!selectionPointer || selectionPointer.pointerId !== event.pointerId) return;
+    const current = selectionPointer;
+    const time = selectionTime(event, current.canvas, buffer);
+    if (!current.moved) seekGuitarToTime(time); else seekGuitarToTime(state.guitarSelectionStart);
+    current.wrap.classList.remove("selecting");
+    selectionPointer = null;
+  };
+  [[guitarOriginalCanvas, $("#guitarOriginalWaveWrap"), () => state.originalBuffer], [guitarProcessedCanvas, $("#guitarProcessedWaveWrap"), () => state.guitarProcessedBuffer]].forEach(([canvas, wrap, getBuffer]) => {
+    canvas.addEventListener("pointerdown", (event) => begin(event, canvas, wrap, getBuffer()));
+    canvas.addEventListener("pointermove", (event) => move(event, getBuffer()));
+    canvas.addEventListener("pointerup", (event) => end(event, getBuffer()));
+    canvas.addEventListener("pointercancel", (event) => end(event, getBuffer()));
+  });
+  const bindCursor = (cursor, canvas, wrap, getBuffer) => {
+    let dragging = false;
+    cursor.addEventListener("pointerdown", (event) => {
+      if (!getBuffer()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragging = true;
+      cursor.setPointerCapture(event.pointerId);
+      wrap.classList.add("selecting");
+      seekGuitarToTime(selectionTime(event, canvas, getBuffer()));
+    });
+    cursor.addEventListener("pointermove", (event) => { if (dragging) seekGuitarToTime(selectionTime(event, canvas, getBuffer())); });
+    const finish = (event) => {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove("selecting");
+      if (cursor.hasPointerCapture(event.pointerId)) cursor.releasePointerCapture(event.pointerId);
+    };
+    cursor.addEventListener("pointerup", finish);
+    cursor.addEventListener("pointercancel", finish);
+    cursor.addEventListener("keydown", (event) => {
+      if (!getBuffer()) return;
+      const step = event.shiftKey ? 1 : 0.1;
+      if (event.key === "ArrowLeft") { event.preventDefault(); seekGuitarToTime(state.guitarCursorTime - step); }
+      if (event.key === "ArrowRight") { event.preventDefault(); seekGuitarToTime(state.guitarCursorTime + step); }
+    });
+  };
+  bindCursor(guitarOriginalPlayhead, guitarOriginalCanvas, $("#guitarOriginalWaveWrap"), () => state.originalBuffer);
+  bindCursor(guitarProcessedPlayhead, guitarProcessedCanvas, $("#guitarProcessedWaveWrap"), () => state.guitarProcessedBuffer);
+}
+
+function switchMode(mode) {
+  const guitar = mode === "guitar";
+  $("#filtersModePanel").hidden = guitar;
+  $("#guitarModePanel").hidden = !guitar;
+  $$(".mode-tab").forEach((tab) => { const active = tab.dataset.mode === mode; tab.classList.toggle("active", active); tab.setAttribute("aria-selected", String(active)); });
+  if (guitar) requestAnimationFrame(() => {
+    drawWaveform(guitarOriginalCanvas, state.originalBuffer, "#28777a");
+    drawWaveform(guitarProcessedCanvas, state.guitarProcessedBuffer, "#ffb54a");
+    updateGuitarSelectionDisplay();
+    updateGuitarPlaybackCursor();
+    drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
+  });
 }
 
 function filterLabel(type) {
@@ -454,6 +954,71 @@ async function loadPresets() {
   }
 }
 
+function guitarEffectLabel(type) {
+  return ({ overdrive: "Overdrive", distortion: "Distorção", delay: "Delay", reverb: "Reverb", chorus: "Chorus", wah: "Wah-Wah" })[type] || type;
+}
+
+function applyGuitarConfig(effects) {
+  effects.forEach((effect) => {
+    const cardType = effect.type;
+    const card = $(`[data-guitar-effect='${cardType}']`);
+    if (!card) return;
+    if (cardType === "overdrive") {
+      setGuitarValues({ guitarOverdriveDrive: effect.drive ?? 0.55, guitarOverdriveTone: effect.tone ?? 0.6, guitarOverdriveMix: effect.mix ?? 0.8 });
+    } else if (cardType === "distortion") {
+      setGuitarValues({ guitarDistortionDrive: effect.drive ?? 0.7, guitarDistortionTone: effect.tone ?? 0.55, guitarDistortionMix: effect.mix ?? 0.75 });
+    } else if (cardType === "delay") {
+      setGuitarValues({ guitarDelayTime: effect.time_ms ?? 320, guitarDelayFeedback: effect.feedback ?? 0.35, guitarDelayMix: effect.mix ?? 0.32 });
+    } else if (cardType === "reverb") {
+      setGuitarValues({ guitarReverbSize: effect.size ?? 0.55, guitarReverbDamping: effect.damping ?? 0.35, guitarReverbMix: effect.mix ?? 0.28 });
+    } else if (cardType === "chorus") {
+      setGuitarValues({ guitarChorusRate: effect.rate_hz ?? 0.8, guitarChorusDepth: effect.depth_ms ?? 7, guitarChorusMix: effect.mix ?? 0.35 });
+    } else if (cardType === "wah") {
+      setGuitarValues({ guitarWahPosition: effect.position ?? 0.5, guitarWahRate: effect.rate_hz ?? 0.65, guitarWahResonance: effect.resonance ?? 0.55, guitarWahMix: effect.mix ?? 0.72 });
+    }
+    const enabled = effect.enabled !== false;
+    card.classList.toggle("bypassed", !enabled);
+    const button = card.querySelector("[data-guitar-toggle]");
+    button.textContent = enabled ? "Ativo" : "Bypass";
+    button.setAttribute("aria-pressed", String(enabled));
+  });
+  updateGuitarOutputs();
+  switchMode("guitar");
+}
+
+async function loadGuitarHistory() {
+  try {
+    const records = await api("/api/guitar/history", { headers: apiHeaders() });
+    $("#guitarHistoryCount").textContent = records.length;
+    $("#guitarHistoryEmpty").classList.toggle("hidden", records.length > 0);
+    $("#guitarHistoryList").innerHTML = records.map((job) => `<article class="guitar-history-item"><div class="item-main"><strong>${escapeHtml(job.original_name)}</strong><small>${new Date(job.created_at).toLocaleString("pt-BR")}</small></div><div class="data-cell"><small>Efeitos</small><strong>${job.effects.filter((effect) => effect.enabled !== false).map((effect) => guitarEffectLabel(effect.type)).join(" · ")}</strong></div><div class="data-cell"><small>Tempo</small><strong>${job.processing_ms} ms</strong></div><div class="item-actions"><button type="button" data-play-guitar="${job.audio_url}" title="Reproduzir">▶</button><a href="${appendSession(job.audio_url, true)}" download title="Baixar">↓</a><button class="delete" type="button" data-delete-guitar-job="${job.id}" title="Excluir">×</button></div></article>`).join("");
+  } catch (error) { notify(`Não foi possível carregar os experimentos de guitarra: ${error.message}`, "error"); }
+}
+
+async function loadGuitarPresets() {
+  try {
+    const records = await api("/api/guitar/presets", { headers: apiHeaders() });
+    $("#guitarPresetCount").textContent = records.length;
+    $("#guitarPresetsEmpty").classList.toggle("hidden", records.length > 0);
+    $("#guitarPresetsList").innerHTML = records.map((preset) => `<article class="guitar-preset-item"><div class="item-main"><strong>${escapeHtml(preset.name)}</strong><small>${new Date(preset.created_at).toLocaleString("pt-BR")}</small></div><div class="data-cell"><small>Efeitos</small><strong>${preset.effects.map((effect) => guitarEffectLabel(effect.type)).join(" · ")}</strong></div><div class="item-actions"><button type="button" data-load-guitar-preset='${escapeHtml(JSON.stringify(preset.effects))}' title="Carregar">↗</button><button class="delete" type="button" data-delete-guitar-preset="${preset.id}" title="Excluir">×</button></div></article>`).join("");
+  } catch (error) { notify(`Não foi possível carregar os presets de guitarra: ${error.message}`, "error"); }
+}
+
+async function saveGuitarPreset() {
+  const input = $("#guitarPresetName");
+  if (!input.value.trim()) {
+    notify("Informe um nome para o preset de guitarra.", "error");
+    input.focus();
+    return;
+  }
+  try {
+    await api("/api/guitar/presets", { method: "POST", headers: apiHeaders(true), body: JSON.stringify({ name: input.value.trim(), effects: guitarConfig() }) });
+    input.value = "";
+    await loadGuitarPresets();
+    notify("Preset de guitarra salvo para esta sessão.");
+  } catch (error) { notify(error.message, "error"); }
+}
+
 async function savePreset() {
   const input = $("#presetName");
   if (input.classList.contains("hidden")) {
@@ -527,22 +1092,40 @@ function fileFromBuffer(buffer, name = "audio-editado.wav", fitUploadLimit = fal
 function updateSelectionDisplay() {
   $("#selectionStart").textContent = formatDuration(state.selectionStart);
   $("#selectionEnd").textContent = formatDuration(state.selectionEnd);
-  const overlay = $("#selectionOverlay");
-  const canvas = $("#originalWaveform");
-  const duration = state.originalBuffer?.duration || 0;
-  if (!duration || state.selectionEnd <= state.selectionStart) {
-    overlay.style.width = "0";
-    return;
-  }
-  const width = canvas.getBoundingClientRect().width;
-  overlay.style.left = `${(state.selectionStart / duration) * width}px`;
-  overlay.style.width = `${((state.selectionEnd - state.selectionStart) / duration) * width}px`;
+  const tracks = [
+    { overlay: $("#selectionOverlay"), canvas: originalCanvas, duration: state.originalBuffer?.duration || 0 },
+    { overlay: $("#processedSelectionOverlay"), canvas: processedCanvas, duration: state.processedBuffer?.duration || state.originalBuffer?.duration || 0 },
+  ];
+  tracks.forEach(({ overlay, canvas, duration }) => {
+    if (!overlay) return;
+    if (!duration || state.selectionEnd <= state.selectionStart) {
+      overlay.style.left = "0";
+      overlay.style.width = "0";
+      return;
+    }
+    const width = canvas.getBoundingClientRect().width;
+    overlay.style.left = `${(state.selectionStart / duration) * width}px`;
+    overlay.style.width = `${((state.selectionEnd - state.selectionStart) / duration) * width}px`;
+  });
+}
+
+function seekToTime(time) {
+  const duration = Math.max(originalAudio.duration || 0, processedAudio.duration || 0, state.originalBuffer?.duration || 0, state.processedBuffer?.duration || 0);
+  const nextTime = Math.max(0, Math.min(duration || 0, Number(time) || 0));
+  state.cursorTime = nextTime;
+  [originalAudio, processedAudio].forEach((audio) => {
+    if (audio.duration) audio.currentTime = Math.min(nextTime, audio.duration);
+  });
+  $("#transportTime").textContent = formatDuration(nextTime);
+  updatePlaybackCursor(nextTime, duration);
+  updateMainPlayButton();
 }
 
 function setZoom(value) {
   state.zoom = Math.max(1, Math.min(8, value));
   document.documentElement.style.setProperty("--zoom", state.zoom);
-  $("#zoomLabel").textContent = `${Math.round(state.zoom * 100)}%`;
+  $("#zoomLabel").value = Math.round(state.zoom * 100);
+  [originalCanvas, processedCanvas].forEach((canvas) => { canvas.style.width = `${Math.round(state.zoom * 100)}%`; });
   requestAnimationFrame(() => {
     drawWaveform(originalCanvas, state.originalBuffer, "#28777a");
     drawWaveform(processedCanvas, state.processedBuffer, "#ffb54a");
@@ -577,48 +1160,201 @@ function updateTrackMix() {
   $("#soloProcessed").classList.toggle("active", state.soloProcessed);
 }
 
-async function cutSelection() {
-  const buffer = state.originalBuffer;
-  if (!buffer || state.selectionEnd <= state.selectionStart) {
-    notify("Selecione um trecho na forma de onda original antes de cortar.", "error");
-    return;
-  }
-  const start = Math.floor(state.selectionStart * buffer.sampleRate);
-  const end = Math.ceil(state.selectionEnd * buffer.sampleRate);
-  if (end - start >= buffer.length - 1) {
-    notify("A seleção não pode remover todo o áudio.", "error");
-    return;
-  }
-  state.undoStack.push(state.file);
-  state.redoStack = [];
+function updateTrackControlOutputs() {
+  ["original", "processed"].forEach((track) => {
+    const gain = Number($(`#${track}Gain`).value);
+    const pan = Number($(`#${track}Pan`).value);
+    $(`#${track}GainValue`).value = String(Math.round(gain * 100));
+    $(`#${track}PanValue`).value = String(Math.round(pan * 100));
+  });
+}
+
+async function editAudioBuffer(buffer, startTime, endTime, keepSelection) {
+  const start = Math.max(0, Math.min(buffer.duration, startTime));
+  const end = Math.max(start, Math.min(buffer.duration, endTime));
+  const ranges = keepSelection ? [[start, end]] : [[0, start], [end, buffer.duration]];
+  const frameRanges = ranges.map(([from, to]) => [Math.floor(from * buffer.sampleRate), Math.ceil(to * buffer.sampleRate)]).filter(([from, to]) => to > from);
+  const frameCount = frameRanges.reduce((total, [from, to]) => total + (to - from), 0);
+  if (!frameCount) return null;
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   const context = new AudioContextClass({ sampleRate: buffer.sampleRate });
   try {
-    const edited = context.createBuffer(buffer.numberOfChannels, buffer.length - (end - start), buffer.sampleRate);
+    const edited = context.createBuffer(buffer.numberOfChannels, frameCount, buffer.sampleRate);
     for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
       const source = buffer.getChannelData(channel);
       const target = edited.getChannelData(channel);
-      target.set(source.subarray(0, start), 0);
-      target.set(source.subarray(end), start);
+      let offset = 0;
+      frameRanges.forEach(([from, to]) => {
+        target.set(source.subarray(from, to), offset);
+        offset += to - from;
+      });
     }
-    await loadFile(fileFromBuffer(edited, state.file?.name || "audio-editado.wav"));
-    notify("Trecho removido. Use Desfazer para restaurar.");
+    return edited;
   } finally { await context.close(); }
 }
 
+function attachProcessedBuffer(buffer, label) {
+  state.processedBuffer = buffer;
+  const file = fileFromBuffer(buffer, "audio-filtrado.wav");
+  const url = URL.createObjectURL(file);
+  processedAudio.src = url;
+  processedAudio.load();
+  drawWaveform(processedCanvas, buffer, "#ffb54a");
+  $("#processedTrackLabel").textContent = label;
+  $("#downloadProcessed").href = url;
+  $("#downloadProcessed").download = "audio-filtrado.wav";
+  $("#downloadProcessed").classList.remove("disabled");
+  state.spectrum = buildSpectrum(state.originalBuffer, buffer);
+  updateTransportButtons();
+  updatePlaybackCursor(state.cursorTime);
+  updateSelectionDisplay();
+  drawSpectrum();
+  syncSpectrumEmptyState();
+}
+
+function attachGuitarProcessedBuffer(buffer, label) {
+  state.guitarProcessedBuffer = buffer;
+  const file = fileFromBuffer(buffer, "guitarra-processada.wav");
+  const url = URL.createObjectURL(file);
+  guitarAudio.src = url;
+  guitarAudio.load();
+  drawWaveform(guitarProcessedCanvas, buffer, "#ffb54a");
+  $("#guitarProcessedTrackLabel").textContent = label;
+  $("#downloadGuitar").href = url;
+  $("#downloadGuitar").download = "guitarra-processada.wav";
+  $("#guitarResult").hidden = false;
+  state.guitarSpectrum = buildSpectrum(state.originalBuffer, buffer);
+  updateGuitarTransportButtons();
+  updateGuitarPlaybackCursor(state.guitarCursorTime);
+  updateGuitarSelectionDisplay();
+  drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
+  syncSpectrumEmptyState();
+}
+
+function createHistorySnapshot() {
+  return {
+    file: state.file,
+    processedBuffer: state.processedBuffer,
+    guitarProcessedBuffer: state.guitarProcessedBuffer,
+    spectrum: state.spectrum,
+    guitarSpectrum: state.guitarSpectrum,
+    processedLabel: $("#processedTrackLabel").textContent,
+    guitarProcessedLabel: $("#guitarProcessedTrackLabel").textContent,
+    guitarResultLabel: $("#guitarResultLabel").textContent,
+  };
+}
+
+function pushHistorySnapshot() {
+  if (!state.file) return;
+  state.undoStack.push(createHistorySnapshot());
+  state.redoStack = [];
+}
+
+function normalizeHistorySnapshot(snapshot) {
+  if (snapshot?.file) return snapshot;
+  return {
+    file: snapshot,
+    processedBuffer: null,
+    guitarProcessedBuffer: null,
+    spectrum: null,
+    guitarSpectrum: null,
+    processedLabel: "Aplique um filtro",
+    guitarProcessedLabel: "Aplique os efeitos",
+    guitarResultLabel: "",
+  };
+}
+
+async function restoreHistorySnapshot(snapshot) {
+  const saved = normalizeHistorySnapshot(snapshot);
+  if (!saved.file) return;
+  await loadFile(saved.file, true);
+  if (saved.processedBuffer) {
+    attachProcessedBuffer(saved.processedBuffer, saved.processedLabel);
+    state.spectrum = saved.spectrum || buildSpectrum(state.originalBuffer, saved.processedBuffer);
+    drawSpectrum();
+    syncSpectrumEmptyState();
+  }
+  if (saved.guitarProcessedBuffer) {
+    attachGuitarProcessedBuffer(saved.guitarProcessedBuffer, saved.guitarProcessedLabel);
+    state.guitarSpectrum = saved.guitarSpectrum || buildSpectrum(state.originalBuffer, saved.guitarProcessedBuffer);
+    drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
+    syncSpectrumEmptyState();
+    $("#guitarResultLabel").textContent = saved.guitarResultLabel;
+  }
+  updateSelectionDisplay();
+  updateGuitarSelectionDisplay();
+}
+
+async function applySelectionEdit(start, end, keepSelection, source) {
+  const buffer = state.originalBuffer;
+  if (!buffer || end <= start) {
+    notify("Selecione um trecho na forma de onda antes de editar.", "error");
+    return;
+  }
+  if (!keepSelection && end - start >= buffer.duration - (1 / buffer.sampleRate)) {
+    notify("A seleção não pode remover todo o áudio.", "error");
+    return;
+  }
+  const processedBuffer = state.processedBuffer;
+  const guitarProcessedBuffer = state.guitarProcessedBuffer;
+  const processedLabel = $("#processedTrackLabel").textContent;
+  const guitarProcessedLabel = $("#guitarProcessedTrackLabel").textContent;
+  const guitarResultLabel = $("#guitarResultLabel").textContent;
+  try {
+    const editedOriginal = await editAudioBuffer(buffer, start, end, keepSelection);
+    if (!editedOriginal) throw new Error("A edição não gerou áudio. Ajuste a seleção e tente novamente.");
+    const editedProcessed = processedBuffer ? await editAudioBuffer(processedBuffer, start, end, keepSelection) : null;
+    const editedGuitar = guitarProcessedBuffer ? await editAudioBuffer(guitarProcessedBuffer, start, end, keepSelection) : null;
+    pushHistorySnapshot();
+    stopPlayback();
+    stopGuitarPlayback();
+    await loadFile(fileFromBuffer(editedOriginal, state.file?.name || "audio-editado.wav", true), true);
+    if (editedProcessed) attachProcessedBuffer(editedProcessed, processedLabel);
+    if (editedGuitar) {
+      attachGuitarProcessedBuffer(editedGuitar, guitarProcessedLabel);
+      $("#guitarResultLabel").textContent = guitarResultLabel;
+    }
+    state.selectionStart = 0;
+    state.selectionEnd = 0;
+    state.guitarSelectionStart = 0;
+    state.guitarSelectionEnd = 0;
+    updateSelectionDisplay();
+    updateGuitarSelectionDisplay();
+    notify(keepSelection ? `Somente a seleção foi mantida na aba ${source}.` : `Trecho selecionado apagado na aba ${source}.`);
+  } catch (error) {
+    notify(error.message || "Não foi possível editar o áudio selecionado.", "error");
+  }
+}
+
+function cutSelection() {
+  return applySelectionEdit(state.selectionStart, state.selectionEnd, false, "Filtros e FFT");
+}
+
+function keepSelection() {
+  return applySelectionEdit(state.selectionStart, state.selectionEnd, true, "Filtros e FFT");
+}
+
+function cutGuitarSelection() {
+  return applySelectionEdit(state.guitarSelectionStart, state.guitarSelectionEnd, false, "Guitarra");
+}
+
+function keepGuitarSelection() {
+  return applySelectionEdit(state.guitarSelectionStart, state.guitarSelectionEnd, true, "Guitarra");
+}
+
 async function undoEdit() {
-  const file = state.undoStack.pop();
-  if (!file) return notify("Não há edição para desfazer.", "error");
-  if (state.file) state.redoStack.push(state.file);
-  await loadFile(file);
+  const snapshot = state.undoStack.pop();
+  if (!snapshot) return notify("Não há edição para desfazer.", "error");
+  if (state.file) state.redoStack.push(createHistorySnapshot());
+  await restoreHistorySnapshot(snapshot);
   notify("Edição desfeita.");
 }
 
 async function redoEdit() {
-  const file = state.redoStack.pop();
-  if (!file) return notify("Não há edição para refazer.", "error");
-  if (state.file) state.undoStack.push(state.file);
-  await loadFile(file);
+  const snapshot = state.redoStack.pop();
+  if (!snapshot) return notify("Não há edição para refazer.", "error");
+  if (state.file) state.undoStack.push(createHistorySnapshot());
+  await restoreHistorySnapshot(snapshot);
   notify("Edição refeita.");
 }
 
@@ -640,17 +1376,18 @@ async function toggleRecording() {
     recorder.addEventListener("dataavailable", (event) => { if (event.data.size) chunks.push(event.data); });
     recorder.addEventListener("stop", async () => {
       $("#recordAudio").classList.remove("active");
+      $("#recordGuitar").classList.remove("active");
       stream.getTracks().forEach((track) => track.stop());
       try {
         const decoded = await decodeBlob(new Blob(chunks, { type: recorder.mimeType }));
-        if (state.file) state.undoStack.push(state.file);
-        state.redoStack = [];
+        pushHistorySnapshot();
         await loadFile(fileFromBuffer(decoded, `gravacao-${new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")}.wav`));
         notify("Gravação adicionada ao projeto.");
       } catch (_) { notify("Não foi possível converter a gravação.", "error"); }
     });
     recorder.start();
     $("#recordAudio").classList.add("active");
+    $("#recordGuitar").classList.add("active");
     notify("Gravando. Clique no botão vermelho novamente para concluir.");
   } catch (_) { notify("Permissão de microfone não concedida.", "error"); }
 }
@@ -670,13 +1407,28 @@ function bindEvents() {
   fileInput.addEventListener("change", () => loadFile(fileInput.files[0]));
   $("#newProject").addEventListener("click", () => { localStorage.removeItem("signal-forge-session"); location.reload(); });
   $("#saveProject").addEventListener("click", saveProjectSnapshot);
+  $("#applyGuitar").addEventListener("click", submitGuitar);
+  $("#guitarImportButton").addEventListener("click", () => fileInput.click());
+  $("#recordGuitar").addEventListener("click", toggleRecording);
+  $$(".mode-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
+  $$("[data-guitar-preset]").forEach((button) => button.addEventListener("click", () => applyGuitarPreset(button.dataset.guitarPreset)));
+  $$("#guitarEffects input[type='range']").forEach((input) => input.addEventListener("input", updateGuitarOutputs));
+  $$("[data-guitar-toggle]").forEach((button) => button.addEventListener("click", () => {
+    const card = button.closest("[data-guitar-effect]");
+    const enabled = card.classList.toggle("bypassed") === false;
+    button.textContent = enabled ? "Ativo" : "Bypass";
+    button.setAttribute("aria-pressed", String(enabled));
+  }));
   $("#undoEdit").addEventListener("click", undoEdit);
   $("#redoEdit").addEventListener("click", redoEdit);
   $("#cutSelection").addEventListener("click", cutSelection);
+  $("#deleteMainSelection").addEventListener("click", cutSelection);
+  $("#keepMainSelection").addEventListener("click", keepSelection);
   $("#recordAudio").addEventListener("click", toggleRecording);
   $("#zoomIn").addEventListener("click", () => setZoom(state.zoom * 1.5));
   $("#zoomOut").addEventListener("click", () => setZoom(state.zoom / 1.5));
   $("#zoomFit").addEventListener("click", () => setZoom(1));
+  $("#zoomLabel").addEventListener("change", (event) => setZoom(Number(event.target.value) / 100));
   $("#playMain").addEventListener("click", () => {
     if (state.activeAudio && !state.activeAudio.paused && !state.activeAudio.ended) {
       state.activeAudio.pause();
@@ -688,8 +1440,8 @@ function bindEvents() {
     else notify("Importe ou grave um áudio primeiro.", "error");
   });
   $("#stopMain").addEventListener("click", stopPlayback);
-  $("#skipStart").addEventListener("click", () => { [originalAudio, processedAudio].forEach((audio) => { audio.currentTime = 0; }); updatePlaybackPosition(); });
-  $("#skipEnd").addEventListener("click", () => { const audio = state.activeAudio || (processedAudio.src ? processedAudio : originalAudio); if (audio?.duration) { audio.currentTime = audio.duration; updatePlaybackPosition(); } });
+  $("#skipStart").addEventListener("click", () => seekToTime(0));
+  $("#skipEnd").addEventListener("click", () => { const audio = state.activeAudio || (processedAudio.src ? processedAudio : originalAudio); if (audio?.duration) seekToTime(audio.duration); });
   [originalAudio, processedAudio].forEach((audio) => {
     audio.addEventListener("play", updateMainPlayButton);
     audio.addEventListener("pause", updateMainPlayButton);
@@ -703,34 +1455,118 @@ function bindEvents() {
     $(selector).addEventListener("input", (event) => {
       const graph = state.audioGraphs.get(audio);
       if (graph) graph[property][property].value = Number(event.target.value);
+      updateTrackControlOutputs();
     });
   });
+  [["#guitarOriginalGain", guitarOriginalAudio, "gain"], ["#guitarOriginalPan", guitarOriginalAudio, "pan"], ["#guitarProcessedGain", guitarAudio, "gain"], ["#guitarProcessedPan", guitarAudio, "pan"]].forEach(([selector, audio, property]) => {
+    $(selector).addEventListener("input", (event) => {
+      const graph = state.audioGraphs.get(audio);
+      if (graph) graph[property][property].value = Number(event.target.value);
+      updateGuitarTrackControlOutputs();
+    });
+  });
+  [["original", "Gain", 0, 200], ["original", "Pan", -100, 100], ["processed", "Gain", 0, 200], ["processed", "Pan", -100, 100]].forEach(([track, parameter, min, max]) => {
+    $(`#${track}${parameter}Value`).addEventListener("change", (event) => {
+      const entered = Number(event.target.value);
+      const percent = Number.isFinite(entered) ? Math.max(min, Math.min(max, entered)) : 0;
+      event.target.value = String(percent);
+      $(`#${track}${parameter}`).value = String(percent / 100 * (parameter === "Gain" ? 1 : 1));
+      $(`#${track}${parameter}`).dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  });
+  [["guitarOriginal", "Gain", 0, 200], ["guitarOriginal", "Pan", -100, 100], ["guitarProcessed", "Gain", 0, 200], ["guitarProcessed", "Pan", -100, 100]].forEach(([track, parameter, min, max]) => {
+    $(`#${track}${parameter}Value`).addEventListener("change", (event) => {
+      const entered = Number(event.target.value);
+      const percent = Number.isFinite(entered) ? Math.max(min, Math.min(max, entered)) : 0;
+      event.target.value = String(percent);
+      $(`#${track}${parameter}`).value = String(percent / 100);
+      $(`#${track}${parameter}`).dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  });
+  [["muteGuitarOriginal", "guitarMuteOriginal"], ["muteGuitarProcessed", "guitarMuteProcessed"], ["soloGuitarOriginal", "guitarSoloOriginal"], ["soloGuitarProcessed", "guitarSoloProcessed"]].forEach(([id, key]) => {
+    $(`#${id}`).addEventListener("click", () => { state[key] = !state[key]; updateGuitarTrackMix(); });
+  });
 
-  let selecting = false;
-  let selectionAnchor = 0;
-  const selectionTime = (event) => {
-    if (!state.originalBuffer) return 0;
-    const rect = originalCanvas.getBoundingClientRect();
-    return Math.max(0, Math.min(state.originalBuffer.duration, ((event.clientX - rect.left) / rect.width) * state.originalBuffer.duration));
+  let selectionPointer = null;
+  const selectionTime = (event, canvas, buffer) => {
+    if (!buffer) return 0;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = rect.width ? (event.clientX - rect.left) / rect.width : 0;
+    return Math.max(0, Math.min(buffer.duration, ratio * buffer.duration));
   };
-  originalCanvas.addEventListener("pointerdown", (event) => {
-    if (!state.originalBuffer) return;
-    selecting = true;
-    originalCanvas.setPointerCapture(event.pointerId);
-    selectionAnchor = selectionTime(event);
-    state.selectionStart = selectionAnchor;
-    state.selectionEnd = selectionAnchor;
-    $("#originalWaveWrap").classList.add("selecting");
+  const beginSelection = (event, canvas, wrap, buffer) => {
+    if (!buffer) return;
+    selectionPointer = { canvas, wrap, pointerId: event.pointerId, anchor: selectionTime(event, canvas, buffer), moved: false };
+    canvas.setPointerCapture(event.pointerId);
+    wrap.classList.add("selecting");
+    state.selectionStart = selectionPointer.anchor;
+    state.selectionEnd = selectionPointer.anchor;
     updateSelectionDisplay();
-  });
-  originalCanvas.addEventListener("pointermove", (event) => {
-    if (!selecting) return;
-    const time = selectionTime(event);
-    state.selectionStart = Math.min(selectionAnchor, time);
-    state.selectionEnd = Math.max(selectionAnchor, time);
+  };
+  const moveSelection = (event, buffer) => {
+    if (!selectionPointer || selectionPointer.pointerId !== event.pointerId) return;
+    const time = selectionTime(event, selectionPointer.canvas, buffer);
+    if (Math.abs(time - selectionPointer.anchor) > 0.01) selectionPointer.moved = true;
+    if (!selectionPointer.moved) return;
+    state.selectionStart = Math.min(selectionPointer.anchor, time);
+    state.selectionEnd = Math.max(selectionPointer.anchor, time);
     updateSelectionDisplay();
+  };
+  const endSelection = (event, buffer) => {
+    if (!selectionPointer || selectionPointer.pointerId !== event.pointerId) return;
+    const current = selectionPointer;
+    const time = selectionTime(event, current.canvas, buffer);
+    if (!current.moved) seekToTime(time);
+    else seekToTime(state.selectionStart);
+    current.wrap.classList.remove("selecting");
+    selectionPointer = null;
+  };
+  [[originalCanvas, $("#originalWaveWrap"), () => state.originalBuffer], [processedCanvas, $("#processedWaveWrap"), () => state.processedBuffer]].forEach(([canvas, wrap, getBuffer]) => {
+    canvas.addEventListener("pointerdown", (event) => beginSelection(event, canvas, wrap, getBuffer()));
+    canvas.addEventListener("pointermove", (event) => moveSelection(event, getBuffer()));
+    canvas.addEventListener("pointerup", (event) => endSelection(event, getBuffer()));
+    canvas.addEventListener("pointercancel", (event) => endSelection(event, getBuffer()));
   });
-  originalCanvas.addEventListener("pointerup", () => { selecting = false; $("#originalWaveWrap").classList.remove("selecting"); });
+  const bindCursorDrag = (cursor, canvas, wrap, getBuffer) => {
+    let dragging = false;
+    const move = (event) => {
+      if (!dragging) return;
+      seekToTime(selectionTime(event, canvas, getBuffer()));
+    };
+    cursor.addEventListener("pointerdown", (event) => {
+      if (!getBuffer()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragging = true;
+      cursor.setPointerCapture(event.pointerId);
+      wrap.classList.add("selecting");
+      seekToTime(selectionTime(event, canvas, getBuffer()));
+    });
+    cursor.addEventListener("pointermove", move);
+    const end = (event) => {
+      if (!dragging) return;
+      dragging = false;
+      wrap.classList.remove("selecting");
+      if (cursor.hasPointerCapture(event.pointerId)) cursor.releasePointerCapture(event.pointerId);
+    };
+    cursor.addEventListener("pointerup", end);
+    cursor.addEventListener("pointercancel", end);
+    cursor.addEventListener("keydown", (event) => {
+      const buffer = getBuffer();
+      if (!buffer) return;
+      const step = event.shiftKey ? 1 : 0.1;
+      if (event.key === "ArrowLeft") { event.preventDefault(); seekToTime(state.cursorTime - step); }
+      if (event.key === "ArrowRight") { event.preventDefault(); seekToTime(state.cursorTime + step); }
+    });
+  };
+  bindCursorDrag(originalPlayhead, originalCanvas, $("#originalWaveWrap"), () => state.originalBuffer);
+  bindCursorDrag(processedPlayhead, processedCanvas, $("#processedWaveWrap"), () => state.processedBuffer);
+  $("#resetSelection").addEventListener("click", () => {
+    state.selectionStart = 0;
+    state.selectionEnd = 0;
+    updateSelectionDisplay();
+    notify("Seleção limpa.");
+  });
   document.addEventListener("keydown", (event) => {
     if (event.target.matches("input, textarea")) return;
     if (event.code === "Space") {
@@ -749,6 +1585,8 @@ function bindEvents() {
   $$("input[name='implementation']").forEach((radio) => radio.addEventListener("change", updateImplementation));
   bindPair("#cutoffLow", "#cutoffLowNumber", "#cutoffLowOutput");
   bindPair("#cutoffHigh", "#cutoffHighNumber", "#cutoffHighOutput");
+  updateGuitarOutputs();
+  updateTrackControlOutputs();
   $("#filterOrder").addEventListener("input", (event) => { $("#orderOutput").textContent = event.target.value; });
   filterForm.addEventListener("submit", submitFilter);
   $("#savePresetButton").addEventListener("click", savePreset);
@@ -758,6 +1596,23 @@ function bindEvents() {
   $("#playOriginal").addEventListener("click", () => playAudio(originalAudio, "Reproduzindo faixa original"));
   $("#playProcessed").addEventListener("click", () => playAudio(processedAudio, "Reproduzindo faixa filtrada"));
   $("#stopAudio").addEventListener("click", stopPlayback);
+  $("#playGuitarOriginal").addEventListener("click", () => playGuitarAudio(guitarOriginalAudio, "Reproduzindo guitarra original"));
+  $("#playGuitarProcessed").addEventListener("click", () => playGuitarAudio(guitarAudio, "Reproduzindo guitarra processada"));
+  $("#stopGuitarAudio").addEventListener("click", stopGuitarPlayback);
+  $("#deleteGuitarSelection").addEventListener("click", cutGuitarSelection);
+  $("#keepGuitarSelection").addEventListener("click", keepGuitarSelection);
+  $("#resetGuitarSelection").addEventListener("click", () => {
+    state.guitarSelectionStart = 0;
+    state.guitarSelectionEnd = 0;
+    updateGuitarSelectionDisplay();
+    notify("Seleção da guitarra limpa.");
+  });
+  [guitarOriginalAudio, guitarAudio].forEach((audio) => {
+    audio.addEventListener("play", updateGuitarPlaybackButtons);
+    audio.addEventListener("pause", updateGuitarPlaybackButtons);
+    audio.addEventListener("ended", () => { updateGuitarPlaybackPosition(); updateGuitarPlaybackButtons(); });
+  });
+  bindGuitarWaveInteractions();
   $(".bottom-nav [data-target='studioTop']").addEventListener("click", () => $("#studioTop").scrollIntoView({ behavior: "smooth" }));
   $("#focusFilters").addEventListener("click", () => {
     $(".tab[data-tab='presets']").click();
@@ -803,21 +1658,59 @@ function bindEvents() {
     }
   });
 
+  $("#saveGuitarPreset").addEventListener("click", saveGuitarPreset);
+  $$('[data-guitar-library-tab]').forEach((tab) => tab.addEventListener("click", () => {
+    $$('[data-guitar-library-tab]').forEach((item) => { item.classList.toggle("active", item === tab); item.setAttribute("aria-selected", item === tab); });
+    const history = tab.dataset.guitarLibraryTab === "history";
+    $("#guitarHistoryPanel").hidden = !history;
+    $("#guitarPresetsPanel").hidden = history;
+  }));
+  $("#guitarHistoryList").addEventListener("click", async (event) => {
+    const play = event.target.closest("[data-play-guitar]");
+    const remove = event.target.closest("[data-delete-guitar-job]");
+    if (play) {
+      guitarAudio.src = appendSession(play.dataset.playGuitar);
+      guitarAudio.play().catch(() => notify("O navegador bloqueou a reprodução automática.", "error"));
+    }
+    if (remove) {
+      try { await api(`/api/guitar/history/${remove.dataset.deleteGuitarJob}`, { method: "DELETE", headers: apiHeaders() }); await loadGuitarHistory(); notify("Experimento de guitarra removido."); }
+      catch (error) { notify(error.message, "error"); }
+    }
+  });
+  $("#guitarPresetsList").addEventListener("click", async (event) => {
+    const load = event.target.closest("[data-load-guitar-preset]");
+    const remove = event.target.closest("[data-delete-guitar-preset]");
+    if (load) applyGuitarConfig(JSON.parse(load.dataset.loadGuitarPreset));
+    if (remove) {
+      try { await api(`/api/guitar/presets/${remove.dataset.deleteGuitarPreset}`, { method: "DELETE", headers: apiHeaders() }); await loadGuitarPresets(); notify("Preset de guitarra excluído."); }
+      catch (error) { notify(error.message, "error"); }
+    }
+  });
+
   const resizeObserver = new ResizeObserver(() => {
     drawWaveform(originalCanvas, state.originalBuffer, "#28777a");
     drawWaveform(processedCanvas, state.processedBuffer, "#ffb54a");
     drawSpectrum();
+    drawWaveform(guitarOriginalCanvas, state.originalBuffer, "#28777a");
+    drawWaveform(guitarProcessedCanvas, state.guitarProcessedBuffer, "#ffb54a");
+    updateGuitarSelectionDisplay();
+    updateGuitarPlaybackCursor();
+    drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
   });
-  [originalCanvas, processedCanvas, spectrumCanvas].forEach((canvas) => resizeObserver.observe(canvas));
+  [originalCanvas, processedCanvas, spectrumCanvas, guitarOriginalCanvas, guitarProcessedCanvas, guitarSpectrumCanvas].forEach((canvas) => resizeObserver.observe(canvas));
 }
 
 async function init() {
   bindEvents();
   updateImplementation();
   updateTrackMix();
+  updateGuitarTrackControlOutputs();
+  updateGuitarTrackMix();
+  updateGuitarTransportButtons();
+  updateGuitarPlaybackButtons();
   setZoom(1);
   drawSpectrum();
-  await Promise.all([loadHistory(), loadPresets()]);
+  await Promise.all([loadHistory(), loadPresets(), loadGuitarHistory(), loadGuitarPresets()]);
 }
 
 init();

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.io import wavfile
 
-from app.audio_processing import AudioValidationError, FilterConfig, apply_filter, spectrum_comparison
+from app.audio_processing import AudioValidationError, FilterConfig, apply_filter, read_wav, spectrum_comparison
 
 
 SAMPLE_RATE = 44_100
@@ -42,3 +43,11 @@ def test_spectrum_is_bounded_and_downsampled() -> None:
     assert max(result["original_db"]) <= 0
     assert min(result["original_db"]) >= -120
 
+
+def test_audio_longer_than_five_minutes_is_accepted(tmp_path) -> None:
+    path = tmp_path / "long.wav"
+    wavfile.write(path, 10, np.zeros(3_010, dtype=np.int16))
+    sample_rate, data, metadata = read_wav(path)
+    assert sample_rate == 10
+    assert data.shape == (3_010,)
+    assert metadata.duration_seconds > 300
