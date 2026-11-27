@@ -10,6 +10,7 @@ from app.guitar_effects import apply_guitar_effects
 SAMPLE_RATE = 16_000
 
 
+# [ARQ-09-GUITARRA] Verifica formato, valores finitos e amplitude da cadeia processada.
 def test_guitar_chain_returns_finite_audio_with_same_shape() -> None:
     time = np.arange(SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
     source = 0.2 * np.sin(2 * np.pi * 440 * time)

@@ -12,6 +12,7 @@ EFFECT_TYPES = {"overdrive", "distortion", "delay", "reverb", "chorus", "wah"}
 
 
 def _channels(data: np.ndarray) -> tuple[np.ndarray, bool]:
+    # Padroniza mono/estéreo como matriz de amostras por canal para os efeitos.
     values = np.asarray(data, dtype=np.float64)
     if values.ndim == 1:
         return values[:, None], True
@@ -31,10 +32,12 @@ def _value(effect: dict[str, Any], name: str, default: float, minimum: float, ma
 
 
 def _mix(dry: np.ndarray, wet: np.ndarray, amount: float) -> np.ndarray:
+    # Mix combina o sinal original (dry) com o sinal que recebeu o efeito (wet).
     return dry * (1.0 - amount) + wet * amount
 
 
 def _feedback_delay(data: np.ndarray, delay_samples: int, feedback: float) -> np.ndarray:
+    # A matriz permite calcular as repetições com SciPy, evitando um laço Python por amostra.
     frames, channels = data.shape
     rows = int(np.ceil(frames / delay_samples))
     padded = np.zeros((rows * delay_samples, channels), dtype=np.float64)
@@ -45,6 +48,7 @@ def _feedback_delay(data: np.ndarray, delay_samples: int, feedback: float) -> np
 
 
 def _overdrive(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.ndarray:
+    # Saturação com tanh; a distorção acrescenta mais ganho e um recorte mais intenso.
     drive = _value(effect, "drive", 0.55, 0.0, 1.0)
     tone = _value(effect, "tone", 0.6, 0.0, 1.0)
     mix = _value(effect, "mix", 0.8, 0.0, 1.0)
@@ -64,6 +68,7 @@ def _overdrive(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np
 
 
 def _delay(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.ndarray:
+    # Converte milissegundos em amostras e mistura as repetições com o áudio original.
     delay_ms = _value(effect, "time_ms", 320.0, 10.0, 1200.0)
     feedback = _value(effect, "feedback", 0.35, 0.0, 0.86)
     mix = _value(effect, "mix", 0.32, 0.0, 1.0)
@@ -76,6 +81,7 @@ def _delay(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.nda
 
 
 def _reverb(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.ndarray:
+    # Combina atrasos com realimentação e filtragem para simular reflexões de um ambiente.
     size = _value(effect, "size", 0.55, 0.0, 1.0)
     damping = _value(effect, "damping", 0.35, 0.0, 1.0)
     mix = _value(effect, "mix", 0.28, 0.0, 1.0)
@@ -95,6 +101,7 @@ def _reverb(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.nd
 
 
 def _chorus(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.ndarray:
+    # Uma senoide modula o atraso de uma cópia do sinal; a interpolação permite atrasos fracionários.
     rate = _value(effect, "rate_hz", 0.8, 0.05, 5.0)
     depth_ms = _value(effect, "depth_ms", 7.0, 0.1, 20.0)
     mix = _value(effect, "mix", 0.35, 0.0, 1.0)
@@ -111,6 +118,7 @@ def _chorus(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.nd
 
 
 def _wah(data: np.ndarray, sample_rate: int, effect: dict[str, Any]) -> np.ndarray:
+    # Aproxima a varredura do wah usando filtros passa-banda atualizados por blocos.
     position = _value(effect, "position", 0.5, 0.0, 1.0)
     rate = _value(effect, "rate_hz", 0.65, 0.0, 4.0)
     resonance = _value(effect, "resonance", 0.55, 0.1, 1.0)
@@ -148,11 +156,13 @@ def validate_guitar_effects(effects: list[dict[str, Any]]) -> None:
             raise AudioValidationError("O estado do efeito de guitarra é inválido.")
 
 
+# [ARQ-07] Executa a cadeia na ordem recebida; o resultado de um efeito entra no próximo.
 def apply_guitar_effects(data: np.ndarray, sample_rate: int, effects: list[dict[str, Any]]) -> np.ndarray:
     validate_guitar_effects(effects)
     values, was_mono = _channels(data)
     result = values.copy()
     for effect in effects:
+        # Bypass pula o cálculo deste efeito sem removê-lo da configuração salva.
         if not effect.get("enabled", True):
             continue
         effect_type = effect["type"]
@@ -168,6 +178,7 @@ def apply_guitar_effects(data: np.ndarray, sample_rate: int, effects: list[dict[
             result = _wah(result, sample_rate, effect)
     if not np.all(np.isfinite(result)):
         raise AudioValidationError("Os efeitos geraram valores numéricos inválidos.")
+    # Reduz picos altos antes da exportação e devolve o mesmo formato mono/estéreo da entrada.
     peak = float(np.max(np.abs(result))) if result.size else 0.0
     if peak > 0.98:
         result *= 0.98 / peak

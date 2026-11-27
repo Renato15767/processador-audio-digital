@@ -1,5 +1,6 @@
 .venv/
 .data/
+musicas_teste/
 .pytest_cache/
 __pycache__/
 *.py[cod]

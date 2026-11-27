@@ -22,6 +22,7 @@ def wav_bytes() -> bytes:
     return output.getvalue()
 
 
+# [ARQ-09-API] TestClient verifica upload, resposta, download, histórico e presets sem abrir o navegador.
 def test_full_processing_history_and_preset_flow() -> None:
     with TestClient(app) as client:
         response = client.post(

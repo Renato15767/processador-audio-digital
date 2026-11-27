@@ -3,6 +3,8 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 
+// [ARQ-03] Estado da interface: as duas abas compartilham o áudio original e mantêm seus resultados.
+// Buffers e pilhas de edição ficam na memória; o SQLite define a biblioteca persistente.
 const state = {
   sessionId: localStorage.getItem("signal-forge-session") || crypto.randomUUID(),
   file: null,
@@ -16,8 +18,8 @@ const state = {
   timer: null,
   zoom: 1,
   cursorTime: 0,
-  selectionStart: 0,
-  selectionEnd: 0,
+  selectionStart: 0, //
+  selectionEnd: 0, //
   guitarCursorTime: 0,
   guitarSelectionStart: 0,
   guitarSelectionEnd: 0,
@@ -29,6 +31,7 @@ const state = {
   guitarSoloProcessed: false,
   undoStack: [],
   redoStack: [],
+  editing: false,
   recorder: null,
   recordStream: null,
   audioContext: null,
@@ -63,6 +66,9 @@ const filterForm = $("#filterForm");
 const loadingLayer = $("#loadingLayer");
 const toast = $("#toast");
 const guitarAudio = $("#guitarAudio");
+// Um player separado reproduz o histórico sem substituir as faixas abertas no editor.
+const experimentAudio = new Audio();
+experimentAudio.preload = "metadata";
 
 const DEFAULT_PRESETS = {
   "voz-clara": { name: "Voz clara", filter_type: "highpass", implementation: "IIR", cutoff_low: 100, cutoff_high: null, filter_order: 4 },
@@ -72,12 +78,14 @@ const DEFAULT_PRESETS = {
 };
 
 function apiHeaders(json = false) {
+  // Envia a sessão nos pedidos HTTP. O identificador organiza os dados, sem implementar login.
   const headers = { "X-Session-ID": state.sessionId };
   if (json) headers["Content-Type"] = "application/json";
   return headers;
 }
 
 async function api(path, options = {}) {
+  // Centraliza o fetch e transforma respostas HTTP de erro em mensagens para a interface.
   const response = await fetch(path, options);
   if (!response.ok) {
     let message = `Erro ${response.status}`;
@@ -85,6 +93,14 @@ async function api(path, options = {}) {
     throw new Error(message);
   }
   return response.status === 204 ? null : response.json();
+}
+
+// [ARQ-03-BIBLIOTECA] O servidor define o identificador; localStorage guarda uma cópia local.
+async function initializeLibrarySession() {
+  // Recupera a mesma biblioteca mesmo após limpar o navegador ou mudar localhost/127.0.0.1.
+  const library = await api("/api/library/session", { method: "POST" });
+  state.sessionId = library.session_id;
+  localStorage.setItem("signal-forge-session", state.sessionId);
 }
 
 function notify(message, type = "success") {
@@ -136,6 +152,7 @@ function prepareCanvas(canvas) {
   return { context, width: rect.width, height: rect.height };
 }
 
+// O canvas resume as amostras por coluna de pixels para desenhar a forma de onda.
 function drawWaveform(canvas, audioBuffer, color) {
   const { context, width, height } = prepareCanvas(canvas);
   context.clearRect(0, 0, width, height);
@@ -185,6 +202,7 @@ function drawWaveform(canvas, audioBuffer, color) {
   context.shadowBlur = 0;
 }
 
+// Desenha as curvas calculadas a partir dos mesmos buffers usados na reprodução e edição.
 function drawSpectrum(canvas = spectrumCanvas, spectrum = state.spectrum) {
   const { context, width, height } = prepareCanvas(canvas);
   context.clearRect(0, 0, width, height);
@@ -244,53 +262,65 @@ function syncSpectrumEmptyState() {
   guitarEmpty.classList.toggle("hidden", guitarVisible);
 }
 
+// [ARQ-08-FFT] A visualização combina até 32 janelas Hann de 1024 amostras com FFT radix-2.
+// O mesmo cálculo atende ao primeiro resultado, aos cortes e à restauração do histórico.
+// Esta estimativa usa normalização própria; não equivale à FFT integral retornada pela API.
 function spectrumSeries(buffer, fftSize = 1024) {
   if (!buffer?.length || !buffer?.sampleRate) return { frequencies: [], db: [] };
   const windowLength = Math.min(fftSize, buffer.length);
-  const start = Math.max(0, Math.floor((buffer.length - windowLength) / 2));
   const real = new Float64Array(fftSize);
   const imag = new Float64Array(fftSize);
+  const power = new Float64Array(fftSize / 2);
   const channels = Array.from({ length: buffer.numberOfChannels }, (_, index) => buffer.getChannelData(index));
-  for (let index = 0; index < windowLength; index += 1) {
-    let sample = 0;
-    const sourceIndex = start + index;
-    for (const channel of channels) sample += channel[sourceIndex] / channels.length;
-    real[index] = sample * (0.5 - 0.5 * Math.cos((2 * Math.PI * index) / Math.max(1, windowLength - 1)));
-  }
-  for (let index = 1, j = 0; index < fftSize; index += 1) {
-    let bit = fftSize >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (index < j) {
-      const realValue = real[index];
-      real[index] = real[j];
-      real[j] = realValue;
-      const imagValue = imag[index];
-      imag[index] = imag[j];
-      imag[j] = imagValue;
+  const windowCount = Math.min(32, Math.max(1, Math.ceil(buffer.length / fftSize)));
+  for (let windowIndex = 0; windowIndex < windowCount; windowIndex += 1) {
+    const start = windowCount === 1 ? 0 : Math.round((buffer.length - windowLength) * windowIndex / (windowCount - 1));
+    real.fill(0);
+    imag.fill(0);
+    for (let index = 0; index < windowLength; index += 1) {
+      let sample = 0;
+      const sourceIndex = start + index;
+      for (const channel of channels) sample += channel[sourceIndex] / channels.length;
+      real[index] = sample * (0.5 - 0.5 * Math.cos((2 * Math.PI * index) / Math.max(1, windowLength - 1)));
     }
-  }
-  for (let size = 2; size <= fftSize; size <<= 1) {
-    const angle = (-2 * Math.PI) / size;
-    const stepReal = Math.cos(angle);
-    const stepImag = Math.sin(angle);
-    for (let offset = 0; offset < fftSize; offset += size) {
-      let factorReal = 1;
-      let factorImag = 0;
-      const half = size >> 1;
-      for (let index = 0; index < half; index += 1) {
-        const even = offset + index;
-        const odd = even + half;
-        const oddReal = real[odd] * factorReal - imag[odd] * factorImag;
-        const oddImag = real[odd] * factorImag + imag[odd] * factorReal;
-        real[odd] = real[even] - oddReal;
-        imag[odd] = imag[even] - oddImag;
-        real[even] += oddReal;
-        imag[even] += oddImag;
-        const nextFactorReal = factorReal * stepReal - factorImag * stepImag;
-        factorImag = factorReal * stepImag + factorImag * stepReal;
-        factorReal = nextFactorReal;
+    for (let index = 1, j = 0; index < fftSize; index += 1) {
+      let bit = fftSize >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (index < j) {
+        const realValue = real[index];
+        real[index] = real[j];
+        real[j] = realValue;
+        const imagValue = imag[index];
+        imag[index] = imag[j];
+        imag[j] = imagValue;
       }
+    }
+    for (let size = 2; size <= fftSize; size <<= 1) {
+      const angle = (-2 * Math.PI) / size;
+      const stepReal = Math.cos(angle);
+      const stepImag = Math.sin(angle);
+      for (let offset = 0; offset < fftSize; offset += size) {
+        let factorReal = 1;
+        let factorImag = 0;
+        const half = size >> 1;
+        for (let index = 0; index < half; index += 1) {
+          const even = offset + index;
+          const odd = even + half;
+          const oddReal = real[odd] * factorReal - imag[odd] * factorImag;
+          const oddImag = real[odd] * factorImag + imag[odd] * factorReal;
+          real[odd] = real[even] - oddReal;
+          imag[odd] = imag[even] - oddImag;
+          real[even] += oddReal;
+          imag[even] += oddImag;
+          const nextFactorReal = factorReal * stepReal - factorImag * stepImag;
+          factorImag = factorReal * stepImag + factorImag * stepReal;
+          factorReal = nextFactorReal;
+        }
+      }
+    }
+    for (let index = 0; index < power.length; index += 1) {
+      power[index] += real[index] ** 2 + imag[index] ** 2;
     }
   }
   const count = fftSize / 2;
@@ -298,22 +328,33 @@ function spectrumSeries(buffer, fftSize = 1024) {
   const db = [];
   for (let index = 0; index < count; index += 1) {
     frequencies.push((index * buffer.sampleRate) / fftSize);
-    const magnitude = Math.sqrt(real[index] ** 2 + imag[index] ** 2) / fftSize;
+    const magnitude = Math.sqrt(power[index] / windowCount) / fftSize;
     db.push(20 * Math.log10(Math.max(magnitude, 1e-8)));
   }
   return { frequencies, db };
 }
 
+// Monta as curvas atualizadas; na guitarra, o original também aparece antes de aplicar efeitos.
 function buildSpectrum(originalBuffer, processedBuffer) {
-  if (!originalBuffer || !processedBuffer) return null;
+  if (!originalBuffer) return null;
   const original = spectrumSeries(originalBuffer);
-  const processed = spectrumSeries(processedBuffer, original.frequencies.length * 2);
-  const count = Math.min(original.frequencies.length, processed.db.length);
+  const processed = processedBuffer ? spectrumSeries(processedBuffer, original.frequencies.length * 2) : null;
+  const count = processed ? Math.min(original.frequencies.length, processed.db.length) : original.frequencies.length;
   return {
     frequencies: original.frequencies.slice(0, count),
     original_db: original.db.slice(0, count),
-    processed_db: processed.db.slice(0, count),
+    processed_db: processed ? processed.db.slice(0, count) : [],
   };
+}
+
+// [ARQ-08-SINCRONIA] Recalcula e redesenha as duas abas usando somente as faixas presentes.
+function refreshSpectra() {
+  // As curvas sempre derivam dos buffers atuais, inclusive quando só existe o original.
+  state.spectrum = buildSpectrum(state.originalBuffer, state.processedBuffer);
+  state.guitarSpectrum = buildSpectrum(state.originalBuffer, state.guitarProcessedBuffer);
+  drawSpectrum();
+  drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
+  syncSpectrumEmptyState();
 }
 
 function updateTransportButtons() {
@@ -365,6 +406,7 @@ function updatePlaybackPosition(follow = false) {
 }
 
 function stopPlayback() {
+  stopExperimentPlayback();
   [originalAudio, processedAudio].forEach((audio) => { audio.pause(); audio.currentTime = 0; });
   state.activeAudio = null;
   state.cursorTime = 0;
@@ -381,6 +423,7 @@ function playAudio(audio, label) {
     updateMainPlayButton();
     return;
   }
+  experimentAudio.pause();
   [originalAudio, processedAudio].filter((item) => item !== audio).forEach((item) => item.pause());
   state.activeAudio = audio;
   $("#transportLabel").textContent = label;
@@ -409,13 +452,14 @@ function playAudio(audio, label) {
   updateMainPlayButton();
 }
 
-async function loadFile(file, allowEditedOversize = false) {
+// [ARQ-03-ENTRADA] Valida a entrada, decodifica com Web Audio e prepara a interface.
+async function loadFile(file, allowEditedOversize = false, decodedBuffer = null) {
   if (!file) return;
-  if (!/\.(wav|mp3|m4a|mp4)$/i.test(file.name)) {
+  if (!/\.(wav|mp3|m4a|mp4)$/i.test(file.name)) { // verificação dos arquivos
     notify("Selecione um arquivo WAV PCM, MP3, M4A ou MP4 de áudio.", "error");
     return;
   }
-  if (!allowEditedOversize && file.size > 30 * 1024 * 1024) {
+  if (!allowEditedOversize && file.size > 30 * 1024 * 1024) { // verifica o limite
     notify("O arquivo excede o limite de 30 MB.", "error");
     return;
   }
@@ -423,19 +467,20 @@ async function loadFile(file, allowEditedOversize = false) {
     stopPlayback();
     stopGuitarPlayback();
     state.file = file;
-    state.originalBuffer = await decodeBlob(file);
-    const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
-    const isMp4Container = String.fromCharCode(...header.slice(4, 8)) === "ftyp" || /\.(m4a|mp4)$/i.test(file.name);
-    state.uploadFile = isMp4Container ? fileFromBuffer(state.originalBuffer, file.name, true) : file;
+    state.originalBuffer = decodedBuffer || await decodeBlob(file); // Decodificacao do som
+    const header = new Uint8Array(await file.slice(0, 12).arrayBuffer()); //
+    // A compatibilidade M4A/MP4 depende da decodificação do navegador; a API recebe o WAV convertido.
+    const isMp4Container = String.fromCharCode(...header.slice(4, 8)) === "ftyp" || /\.(m4a|mp4)$/i.test(file.name); // identifica M4A/MP4
+    state.uploadFile = isMp4Container ? fileFromBuffer(state.originalBuffer, file.name, true) : file; // prepara o WAV. Para os demais formatos, o arquivo é mantido.
     if (!allowEditedOversize && state.uploadFile.size > 30 * 1024 * 1024) {
       throw new Error("O áudio convertido excede o limite de 30 MB.");
     }
     state.processedBuffer = null;
-    state.spectrum = null;
+    state.spectrum = buildSpectrum(state.originalBuffer, null);
     state.currentJob = null;
     state.guitarJob = null;
     state.guitarProcessedBuffer = null;
-    state.guitarSpectrum = null;
+    state.guitarSpectrum = buildSpectrum(state.originalBuffer, null);
     state.cursorTime = 0;
     state.guitarCursorTime = 0;
     state.selectionStart = 0;
@@ -473,7 +518,7 @@ async function loadFile(file, allowEditedOversize = false) {
   drawWaveform(guitarProcessedCanvas, null, "#ffb54a");
   updatePlaybackCursor(0, state.originalBuffer.duration);
   drawSpectrum();
-  drawSpectrum(guitarSpectrumCanvas, null);
+  drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
   syncSpectrumEmptyState();
     $("#guitarFileStatus").textContent = `${file.name} pronto para efeitos`;
     $("#guitarOriginalTrackLabel").textContent = file.name;
@@ -484,6 +529,7 @@ async function loadFile(file, allowEditedOversize = false) {
     updateGuitarSelectionDisplay();
   } catch (error) {
     state.uploadFile = null;
+    if (allowEditedOversize) throw error;
     notify(error.message || "O navegador não conseguiu decodificar o áudio. Verifique se o arquivo está íntegro.", "error");
   }
 }
@@ -502,22 +548,25 @@ function currentFilterConfig() {
   };
 }
 
+// [ARQ-03-ENVIO] FormData leva o arquivo e os parâmetros até POST /api/process.
 async function submitFilter(event) {
-  event.preventDefault();
+  event.preventDefault(); //
   if (!state.file) return;
   const config = currentFilterConfig();
   const body = new FormData();
   body.append("file", state.uploadFile || state.file);
-  Object.entries(config).forEach(([key, value]) => { if (value !== null) body.append(key, String(value)); });
+  Object.entries(config).forEach(([key, value]) => { if (value !== null) body.append(key, String(value)); }); //
   loadingLayer.hidden = false;
   try {
-    const result = await api("/api/process", { method: "POST", headers: apiHeaders(), body });
-    state.currentJob = result.job;
-    state.spectrum = result.spectrum;
-    const processedUrl = appendSession(result.job.processed_url);
-    const processedBlob = await fetch(processedUrl).then((response) => response.blob());
-    state.processedBuffer = await decodeBlob(processedBlob);
-    processedAudio.src = processedUrl;
+    // A API devolve metadados, FFT integral e URLs; o WAV é buscado em outra requisição.
+    // A interface calcula sua estimativa com o buffer decodificado para manter a edição consistente.
+    const result = await api("/api/process", { method: "POST", headers: apiHeaders(), body }); // Envia /api/process
+    state.currentJob = result.job; // guarda os metadados do resultado.
+    const processedUrl = appendSession(result.job.processed_url); // obtém a URL
+    const processedBlob = await fetch(processedUrl).then((response) => response.blob()); // baixa o áudio.
+    state.processedBuffer = await decodeBlob(processedBlob); // decodifica o áudio processado em um buffer.
+    state.spectrum = buildSpectrum(state.originalBuffer, state.processedBuffer);
+    processedAudio.src = processedUrl; //
     drawWaveform(processedCanvas, state.processedBuffer, "#ffb54a");
     updatePlaybackCursor(state.cursorTime, state.originalBuffer?.duration || state.processedBuffer.duration);
     updateSelectionDisplay();
@@ -620,6 +669,7 @@ function applyGuitarPreset(name) {
   notify("Preset de guitarra carregado.");
 }
 
+// Envia a cadeia de efeitos em JSON dentro do formulário, junto com o áudio.
 async function submitGuitar() {
   if (!state.uploadFile) {
     notify("Importe ou grave um áudio antes de aplicar os efeitos.", "error");
@@ -636,7 +686,7 @@ async function submitGuitar() {
     guitarAudio.src = audioUrl;
     const processedBlob = await fetch(audioUrl).then((response) => response.blob());
     state.guitarProcessedBuffer = await decodeBlob(processedBlob);
-    state.guitarSpectrum = result.spectrum;
+    state.guitarSpectrum = buildSpectrum(state.originalBuffer, state.guitarProcessedBuffer);
     drawWaveform(guitarOriginalCanvas, state.originalBuffer, "#28777a");
     drawWaveform(guitarProcessedCanvas, state.guitarProcessedBuffer, "#ffb54a");
     updateGuitarPlaybackCursor(state.guitarCursorTime);
@@ -729,6 +779,7 @@ function seekGuitarToTime(time) {
 }
 
 function stopGuitarPlayback() {
+  stopExperimentPlayback();
   [guitarOriginalAudio, guitarAudio].forEach((audio) => { audio.pause(); audio.currentTime = 0; });
   state.guitarActiveAudio = null;
   state.guitarCursorTime = 0;
@@ -745,6 +796,7 @@ function playGuitarAudio(audio, label) {
     updateGuitarPlaybackButtons();
     return;
   }
+  experimentAudio.pause();
   [guitarOriginalAudio, guitarAudio].filter((item) => item !== audio).forEach((item) => item.pause());
   originalAudio.pause();
   processedAudio.pause();
@@ -877,6 +929,15 @@ function switchMode(mode) {
   });
 }
 
+// Os atalhos inferiores abrem Experimentos/Presets da aba atualmente visível.
+function focusLibrary(tabName) {
+  const guitar = !$("#guitarModePanel").hidden;
+  const tab = guitar ? $(`[data-guitar-library-tab='${tabName}']`) : $(`[data-tab='${tabName}']`);
+  tab.click();
+  const section = guitar ? $(".guitar-library") : $("#librarySection");
+  section.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 function filterLabel(type) {
   return ({ lowpass: "passa-baixa", highpass: "passa-alta", bandpass: "passa-banda" })[type] || type;
 }
@@ -916,6 +977,7 @@ function bindPair(rangeSelector, numberSelector, outputSelector) {
   number.addEventListener("input", () => sync(number, range));
 }
 
+// O histórico é persistido pela API. duration_seconds é a duração do áudio, não a latência do filtro.
 async function loadHistory() {
   try {
     const records = await api("/api/history", { headers: apiHeaders() });
@@ -928,10 +990,11 @@ async function loadHistory() {
         <div class="data-cell"><small>Filtro</small><strong>${escapeHtml(filterLabel(job.filter_type))}</strong></div>
         <div class="data-cell"><small>Implementação</small><strong>${job.implementation} · ordem ${job.filter_order}</strong></div>
         <div class="data-cell"><small>Corte</small><strong>${cutoff}</strong></div>
-        <div class="data-cell"><small>Tempo</small><strong>${job.processing_ms} ms</strong></div>
+        <div class="data-cell" title="Duração total do áudio (minutos:segundos)"><small>Duração</small><strong>${formatDuration(job.duration_seconds).split(".")[0]}</strong></div>
         <div class="item-actions"><button type="button" data-play="${job.id}" data-url="${job.processed_url}" title="Reproduzir">▶</button><a href="${appendSession(job.processed_url, true)}" download title="Baixar">↓</a><button class="delete" type="button" data-delete-job="${job.id}" title="Excluir">×</button></div>
       </article>`;
     }).join("");
+    syncExperimentPlaybackButtons();
   } catch (error) {
     notify(`Não foi possível carregar o histórico: ${error.message}`, "error");
   }
@@ -991,8 +1054,45 @@ async function loadGuitarHistory() {
     const records = await api("/api/guitar/history", { headers: apiHeaders() });
     $("#guitarHistoryCount").textContent = records.length;
     $("#guitarHistoryEmpty").classList.toggle("hidden", records.length > 0);
-    $("#guitarHistoryList").innerHTML = records.map((job) => `<article class="guitar-history-item"><div class="item-main"><strong>${escapeHtml(job.original_name)}</strong><small>${new Date(job.created_at).toLocaleString("pt-BR")}</small></div><div class="data-cell"><small>Efeitos</small><strong>${job.effects.filter((effect) => effect.enabled !== false).map((effect) => guitarEffectLabel(effect.type)).join(" · ")}</strong></div><div class="data-cell"><small>Tempo</small><strong>${job.processing_ms} ms</strong></div><div class="item-actions"><button type="button" data-play-guitar="${job.audio_url}" title="Reproduzir">▶</button><a href="${appendSession(job.audio_url, true)}" download title="Baixar">↓</a><button class="delete" type="button" data-delete-guitar-job="${job.id}" title="Excluir">×</button></div></article>`).join("");
+    $("#guitarHistoryList").innerHTML = records.map((job) => `<article class="guitar-history-item"><div class="item-main"><strong>${escapeHtml(job.original_name)}</strong><small>${new Date(job.created_at).toLocaleString("pt-BR")}</small></div><div class="data-cell"><small>Efeitos</small><strong>${job.effects.filter((effect) => effect.enabled !== false).map((effect) => guitarEffectLabel(effect.type)).join(" · ")}</strong></div><div class="data-cell" title="Duração total do áudio (minutos:segundos)"><small>Duração</small><strong>${formatDuration(job.duration_seconds).split(".")[0]}</strong></div><div class="item-actions"><button type="button" data-play-guitar="${job.audio_url}" title="Reproduzir">▶</button><a href="${appendSession(job.audio_url, true)}" download title="Baixar">↓</a><button class="delete" type="button" data-delete-guitar-job="${job.id}" title="Excluir">×</button></div></article>`).join("");
+    syncExperimentPlaybackButtons();
   } catch (error) { notify(`Não foi possível carregar os experimentos de guitarra: ${error.message}`, "error"); }
+}
+
+function syncExperimentPlaybackButtons() {
+  const playing = !experimentAudio.paused && !experimentAudio.ended;
+  $$("[data-play], [data-play-guitar]").forEach((button) => {
+    const url = appendSession(button.dataset.url || button.dataset.playGuitar);
+    const active = playing && experimentAudio.getAttribute("src") === url;
+    button.textContent = active ? "Ⅱ" : "▶";
+    button.title = active ? "Pausar experimento" : "Reproduzir experimento";
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-pressed", String(active));
+  });
+}
+
+function stopExperimentPlayback() {
+  experimentAudio.pause();
+  if (experimentAudio.getAttribute("src")) experimentAudio.currentTime = 0;
+  syncExperimentPlaybackButtons();
+}
+
+// Preserva currentTime ao pausar/retomar o mesmo experimento; trocar de URL inicia outro áudio.
+async function toggleExperimentPlayback(url) {
+  const source = appendSession(url);
+  if (experimentAudio.getAttribute("src") === source && !experimentAudio.paused && !experimentAudio.ended) {
+    experimentAudio.pause();
+    return;
+  }
+  [originalAudio, processedAudio, guitarOriginalAudio, guitarAudio].forEach((audio) => audio.pause());
+  if (experimentAudio.getAttribute("src") !== source) experimentAudio.src = source;
+  else if (experimentAudio.ended) experimentAudio.currentTime = 0;
+  try {
+    await experimentAudio.play();
+  } catch (error) {
+    if (error.name !== "AbortError") notify("Não foi possível reproduzir o experimento. Verifique se o arquivo está disponível.", "error");
+  }
+  syncExperimentPlaybackButtons();
 }
 
 async function loadGuitarPresets() {
@@ -1015,7 +1115,7 @@ async function saveGuitarPreset() {
     await api("/api/guitar/presets", { method: "POST", headers: apiHeaders(true), body: JSON.stringify({ name: input.value.trim(), effects: guitarConfig() }) });
     input.value = "";
     await loadGuitarPresets();
-    notify("Preset de guitarra salvo para esta sessão.");
+    notify("Preset de guitarra salvo na biblioteca.");
   } catch (error) { notify(error.message, "error"); }
 }
 
@@ -1036,7 +1136,7 @@ async function savePreset() {
     input.value = "";
     input.classList.add("hidden");
     await loadPresets();
-    notify("Preset salvo para esta sessão.");
+    notify("Preset salvo na biblioteca.");
   } catch (error) { notify(error.message, "error"); }
 }
 
@@ -1134,6 +1234,7 @@ function setZoom(value) {
   });
 }
 
+// Ganho e panorama pertencem à reprodução no navegador; não reaplicam o filtro no servidor.
 function getAudioGraph(audio, gainSelector, panSelector) {
   if (state.audioGraphs.has(audio)) return state.audioGraphs.get(audio);
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -1231,13 +1332,15 @@ function attachGuitarProcessedBuffer(buffer, label) {
   syncSpectrumEmptyState();
 }
 
+// [ARQ-08-HISTORICO] Guarda arquivo, buffers original/filtrado/guitarra e rótulos de cada passo.
+// A FFT é recalculada na restauração, em vez de reutilizar curvas potencialmente desatualizadas.
+// Esse histórico de edição é temporário e difere dos Experimentos persistidos no SQLite.
 function createHistorySnapshot() {
   return {
     file: state.file,
+    originalBuffer: state.originalBuffer,
     processedBuffer: state.processedBuffer,
     guitarProcessedBuffer: state.guitarProcessedBuffer,
-    spectrum: state.spectrum,
-    guitarSpectrum: state.guitarSpectrum,
     processedLabel: $("#processedTrackLabel").textContent,
     guitarProcessedLabel: $("#guitarProcessedTrackLabel").textContent,
     guitarResultLabel: $("#guitarResultLabel").textContent,
@@ -1267,25 +1370,33 @@ function normalizeHistorySnapshot(snapshot) {
 async function restoreHistorySnapshot(snapshot) {
   const saved = normalizeHistorySnapshot(snapshot);
   if (!saved.file) return;
-  await loadFile(saved.file, true);
+  // Reutiliza o buffer exato para não recodificar ou reamostrar o áudio a cada passo.
+  await loadFile(saved.file, true, saved.originalBuffer);
   if (saved.processedBuffer) {
     attachProcessedBuffer(saved.processedBuffer, saved.processedLabel);
-    state.spectrum = saved.spectrum || buildSpectrum(state.originalBuffer, saved.processedBuffer);
-    drawSpectrum();
-    syncSpectrumEmptyState();
   }
   if (saved.guitarProcessedBuffer) {
     attachGuitarProcessedBuffer(saved.guitarProcessedBuffer, saved.guitarProcessedLabel);
-    state.guitarSpectrum = saved.guitarSpectrum || buildSpectrum(state.originalBuffer, saved.guitarProcessedBuffer);
-    drawSpectrum(guitarSpectrumCanvas, state.guitarSpectrum);
-    syncSpectrumEmptyState();
     $("#guitarResultLabel").textContent = saved.guitarResultLabel;
   }
+  refreshSpectra();
   updateSelectionDisplay();
   updateGuitarSelectionDisplay();
 }
 
+// [ARQ-08] Aplica o mesmo intervalo aos buffers original, filtrado e de guitarra existentes.
+// A edição e o recálculo acontecem no navegador; os registros antigos da API não são sobrescritos.
+// Impede que cortar, desfazer e refazer alterem as pilhas ao mesmo tempo.
+function setEditing(busy) {
+  state.editing = busy;
+  ["#undoEdit", "#redoEdit", "#cutSelection", "#deleteMainSelection", "#keepMainSelection", "#deleteGuitarSelection", "#keepGuitarSelection"].forEach((selector) => {
+    $(selector).disabled = busy;
+  });
+}
+
+// [ARQ-08-CORTE] false remove o intervalo; true conserva apenas a seleção em todas as faixas.
 async function applySelectionEdit(start, end, keepSelection, source) {
+  if (state.editing) return;
   const buffer = state.originalBuffer;
   if (!buffer || end <= start) {
     notify("Selecione um trecho na forma de onda antes de editar.", "error");
@@ -1300,20 +1411,23 @@ async function applySelectionEdit(start, end, keepSelection, source) {
   const processedLabel = $("#processedTrackLabel").textContent;
   const guitarProcessedLabel = $("#guitarProcessedTrackLabel").textContent;
   const guitarResultLabel = $("#guitarResultLabel").textContent;
+  setEditing(true);
   try {
     const editedOriginal = await editAudioBuffer(buffer, start, end, keepSelection);
     if (!editedOriginal) throw new Error("A edição não gerou áudio. Ajuste a seleção e tente novamente.");
     const editedProcessed = processedBuffer ? await editAudioBuffer(processedBuffer, start, end, keepSelection) : null;
     const editedGuitar = guitarProcessedBuffer ? await editAudioBuffer(guitarProcessedBuffer, start, end, keepSelection) : null;
+    // Salva o estado anterior antes de substituir o áudio pelos novos buffers recortados.
     pushHistorySnapshot();
     stopPlayback();
     stopGuitarPlayback();
-    await loadFile(fileFromBuffer(editedOriginal, state.file?.name || "audio-editado.wav", true), true);
+    await loadFile(fileFromBuffer(editedOriginal, state.file?.name || "audio-editado.wav", true), true, editedOriginal);
     if (editedProcessed) attachProcessedBuffer(editedProcessed, processedLabel);
     if (editedGuitar) {
       attachGuitarProcessedBuffer(editedGuitar, guitarProcessedLabel);
       $("#guitarResultLabel").textContent = guitarResultLabel;
     }
+    refreshSpectra();
     state.selectionStart = 0;
     state.selectionEnd = 0;
     state.guitarSelectionStart = 0;
@@ -1323,6 +1437,8 @@ async function applySelectionEdit(start, end, keepSelection, source) {
     notify(keepSelection ? `Somente a seleção foi mantida na aba ${source}.` : `Trecho selecionado apagado na aba ${source}.`);
   } catch (error) {
     notify(error.message || "Não foi possível editar o áudio selecionado.", "error");
+  } finally {
+    setEditing(false);
   }
 }
 
@@ -1342,22 +1458,37 @@ function keepGuitarSelection() {
   return applySelectionEdit(state.guitarSelectionStart, state.guitarSelectionEnd, true, "Guitarra");
 }
 
+// [ARQ-08-DESFAZER] Leva o estado atual para refazer e restaura apenas o último passo anterior.
 async function undoEdit() {
+  if (state.editing) return;
   const snapshot = state.undoStack.pop();
   if (!snapshot) return notify("Não há edição para desfazer.", "error");
   if (state.file) state.redoStack.push(createHistorySnapshot());
-  await restoreHistorySnapshot(snapshot);
-  notify("Edição desfeita.");
+  setEditing(true);
+  try {
+    await restoreHistorySnapshot(snapshot);
+    notify("Edição desfeita.");
+  } finally {
+    setEditing(false);
+  }
 }
 
+// [ARQ-08-REFAZER] Faz o caminho inverso; restoreHistorySnapshot atualiza também as duas FFTs.
 async function redoEdit() {
+  if (state.editing) return;
   const snapshot = state.redoStack.pop();
   if (!snapshot) return notify("Não há edição para refazer.", "error");
   if (state.file) state.undoStack.push(createHistorySnapshot());
-  await restoreHistorySnapshot(snapshot);
-  notify("Edição refeita.");
+  setEditing(true);
+  try {
+    await restoreHistorySnapshot(snapshot);
+    notify("Edição refeita.");
+  } finally {
+    setEditing(false);
+  }
 }
 
+// MediaRecorder captura o microfone; o áudio gravado depois entra no mesmo fluxo de importação.
 async function toggleRecording() {
   if (state.recorder?.state === "recording") {
     state.recorder.stop();
@@ -1403,9 +1534,9 @@ function saveProjectSnapshot() {
 }
 
 function bindEvents() {
-  [$("#openFileTop"), $("#openFileButton"), dropOverlay].forEach((button) => button.addEventListener("click", () => fileInput.click()));
+  // Abrir um arquivo mantém a sessão e os Experimentos/Presets já salvos nas duas abas.
+  [$("#newProject"), $("#openFileTop"), $("#openFileButton"), dropOverlay].forEach((button) => button.addEventListener("click", () => fileInput.click()));
   fileInput.addEventListener("change", () => loadFile(fileInput.files[0]));
-  $("#newProject").addEventListener("click", () => { localStorage.removeItem("signal-forge-session"); location.reload(); });
   $("#saveProject").addEventListener("click", saveProjectSnapshot);
   $("#applyGuitar").addEventListener("click", submitGuitar);
   $("#guitarImportButton").addEventListener("click", () => fileInput.click());
@@ -1614,21 +1745,15 @@ function bindEvents() {
   });
   bindGuitarWaveInteractions();
   $(".bottom-nav [data-target='studioTop']").addEventListener("click", () => $("#studioTop").scrollIntoView({ behavior: "smooth" }));
-  $("#focusFilters").addEventListener("click", () => {
-    $(".tab[data-tab='presets']").click();
-    $("#librarySection").scrollIntoView({ behavior: "smooth" });
-  });
-  $("#focusSpectrum").addEventListener("click", () => {
-    $(".tab[data-tab='history']").click();
-    $("#librarySection").scrollIntoView({ behavior: "smooth" });
-  });
+  $("#focusFilters").addEventListener("click", () => focusLibrary("presets"));
+  $("#focusSpectrum").addEventListener("click", () => focusLibrary("history"));
 
   const aboutDialog = $("#aboutDialog");
   $("#openAbout").addEventListener("click", () => aboutDialog.showModal());
   $(".dialog-close").addEventListener("click", () => aboutDialog.close());
 
-  $$(".tab").forEach((tab) => tab.addEventListener("click", () => {
-    $$(".tab").forEach((item) => { item.classList.toggle("active", item === tab); item.setAttribute("aria-selected", item === tab); });
+  $$("[data-tab]").forEach((tab) => tab.addEventListener("click", () => {
+    $$("[data-tab]").forEach((item) => { item.classList.toggle("active", item === tab); item.setAttribute("aria-selected", item === tab); });
     const history = tab.dataset.tab === "history";
     $("#historyPanel").hidden = !history;
     $("#presetsPanel").hidden = history;
@@ -1638,11 +1763,11 @@ function bindEvents() {
     const play = event.target.closest("[data-play]");
     const remove = event.target.closest("[data-delete-job]");
     if (play) {
-      processedAudio.src = appendSession(play.dataset.url);
-      updateTransportButtons();
-      playAudio(processedAudio, "Reproduzindo item do histórico");
+      await toggleExperimentPlayback(play.dataset.url);
     }
     if (remove) {
+      const audioUrl = remove.closest("article").querySelector("[data-play]").dataset.url;
+      if (experimentAudio.getAttribute("src") === appendSession(audioUrl)) stopExperimentPlayback();
       try { await api(`/api/history/${remove.dataset.deleteJob}`, { method: "DELETE", headers: apiHeaders() }); await loadHistory(); notify("Item removido do histórico."); }
       catch (error) { notify(error.message, "error"); }
     }
@@ -1669,10 +1794,11 @@ function bindEvents() {
     const play = event.target.closest("[data-play-guitar]");
     const remove = event.target.closest("[data-delete-guitar-job]");
     if (play) {
-      guitarAudio.src = appendSession(play.dataset.playGuitar);
-      guitarAudio.play().catch(() => notify("O navegador bloqueou a reprodução automática.", "error"));
+      await toggleExperimentPlayback(play.dataset.playGuitar);
     }
     if (remove) {
+      const audioUrl = remove.closest("article").querySelector("[data-play-guitar]").dataset.playGuitar;
+      if (experimentAudio.getAttribute("src") === appendSession(audioUrl)) stopExperimentPlayback();
       try { await api(`/api/guitar/history/${remove.dataset.deleteGuitarJob}`, { method: "DELETE", headers: apiHeaders() }); await loadGuitarHistory(); notify("Experimento de guitarra removido."); }
       catch (error) { notify(error.message, "error"); }
     }
@@ -1687,6 +1813,8 @@ function bindEvents() {
     }
   });
 
+  ["play", "pause", "ended", "error", "emptied"].forEach((eventName) => experimentAudio.addEventListener(eventName, syncExperimentPlaybackButtons));
+
   const resizeObserver = new ResizeObserver(() => {
     drawWaveform(originalCanvas, state.originalBuffer, "#28777a");
     drawWaveform(processedCanvas, state.processedBuffer, "#ffb54a");
@@ -1700,7 +1828,14 @@ function bindEvents() {
   [originalCanvas, processedCanvas, spectrumCanvas, guitarOriginalCanvas, guitarProcessedCanvas, guitarSpectrumCanvas].forEach((canvas) => resizeObserver.observe(canvas));
 }
 
+// Recupera a biblioteca local antes de carregar os Experimentos/Presets das duas abas.
 async function init() {
+  try {
+    await initializeLibrarySession();
+  } catch (error) {
+    notify(`Não foi possível abrir a biblioteca salva: ${error.message}. Recarregue a página.`, "error");
+    return;
+  }
   bindEvents();
   updateImplementation();
   updateTrackMix();

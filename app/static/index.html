@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- [ARQ-03-HTML] Estrutura das telas; styles.css define a aparência e app.js controla eventos/API/áudio. -->
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,7 +17,7 @@
   <section class="studio-chrome" aria-label="Ferramentas do editor">
     <div class="menu-strip">
       <strong>Signal Forge</strong>
-      <button type="button" id="newProject">Arquivo</button>
+      <button type="button" id="newProject" title="Abrir arquivo de áudio">Arquivo</button>
       <button type="button" id="saveProject">Salvar projeto</button>
       <button type="button" id="undoEdit">Desfazer</button>
       <button type="button" id="redoEdit">Refazer</button>
@@ -49,6 +50,7 @@
     <button class="mode-tab" type="button" role="tab" data-mode="guitar" aria-selected="false">Guitarra</button>
   </div>
 
+  <!-- As abas compartilham o arquivo de entrada, mas têm configurações e bibliotecas próprias. -->
   <div id="filtersModePanel" class="mode-panel">
   <div class="audacity-workspace">
   <aside class="control-column">
@@ -108,8 +110,8 @@
   </div>
 
   <section class="library-panel card" id="librarySection" aria-labelledby="libraryTitle">
-    <div class="section-title result-heading"><span class="step-number">05</span><div><h2 id="libraryTitle">Seus experimentos</h2><p>Consulte processamentos e configurações salvas nesta sessão.</p></div><div class="tab-list" role="tablist"><button class="tab active" type="button" role="tab" data-tab="history" aria-selected="true">Experimentos <span id="historyCount">0</span></button><button class="tab" type="button" role="tab" data-tab="presets" aria-selected="false">Presets <span id="presetCount">0</span></button></div></div>
-    <div class="tab-panel active" id="historyPanel" role="tabpanel"><div class="empty-library" id="historyEmpty">Os processamentos desta sessão aparecerão aqui.</div><div class="history-list" id="historyList"></div></div><div class="tab-panel" id="presetsPanel" role="tabpanel" hidden><div class="empty-library" id="presetsEmpty">Salve uma configuração para reutilizá-la.</div><div class="preset-list" id="presetList"></div></div>
+    <div class="section-title result-heading"><span class="step-number">05</span><div><h2 id="libraryTitle">Seus experimentos</h2><p>Consulte processamentos e configurações salvas na biblioteca local.</p></div><div class="tab-list" role="tablist"><button class="tab active" type="button" role="tab" data-tab="history" aria-selected="true">Experimentos <span id="historyCount">0</span></button><button class="tab" type="button" role="tab" data-tab="presets" aria-selected="false">Presets <span id="presetCount">0</span></button></div></div>
+    <div class="tab-panel active" id="historyPanel" role="tabpanel"><div class="empty-library" id="historyEmpty">Seus processamentos salvos aparecerão aqui.</div><div class="history-list" id="historyList"></div></div><div class="tab-panel" id="presetsPanel" role="tabpanel" hidden><div class="empty-library" id="presetsEmpty">Salve uma configuração para reutilizá-la.</div><div class="preset-list" id="presetList"></div></div>
   </section>
   </div>
 
@@ -164,7 +166,7 @@
 
 <nav class="bottom-nav" aria-label="Navegação principal"><button type="button" data-target="studioTop"><span aria-hidden="true">⌂</span>Estúdio</button><button type="button" id="focusSpectrum" data-target="librarySection"><span aria-hidden="true">⌁</span>Experimentos</button><button type="button" id="focusFilters" data-target="filterPanel"><span aria-hidden="true">☷</span>Presets</button></nav>
 <input id="fileInput" type="file" accept="audio/wav,audio/mpeg,audio/mp4,audio/x-m4a,.wav,.mp3,.m4a,.mp4" hidden><audio id="originalAudio" preload="metadata"></audio><audio id="processedAudio" preload="metadata"></audio>
-<dialog id="aboutDialog"><button class="dialog-close" type="button" aria-label="Fechar">×</button><p class="eyebrow">Sobre o projeto</p><h2>Processador Web de Áudio Digital</h2><p>Ferramenta educacional para experimentar filtros FIR e IIR, observar formas de onda e comparar o espectro via FFT.</p><dl><div><dt>Back-end</dt><dd>Python, NumPy e SciPy</dd></div><div><dt>Persistência</dt><dd>SQLite por sessão local</dd></div><div><dt>Formatos</dt><dd>WAV PCM, MP3, M4A ou MP4 de áudio, até 30 MB</dd></div></dl></dialog>
+<dialog id="aboutDialog"><button class="dialog-close" type="button" aria-label="Fechar">×</button><p class="eyebrow">Sobre o projeto</p><h2>Processador Web de Áudio Digital</h2><p>Ferramenta educacional para experimentar filtros FIR e IIR, observar formas de onda e comparar o espectro via FFT.</p><dl><div><dt>Back-end</dt><dd>Python, NumPy e SciPy</dd></div><div><dt>Persistência</dt><dd>SQLite com biblioteca local persistente</dd></div><div><dt>Formatos</dt><dd>WAV PCM, MP3, M4A ou MP4 de áudio, até 30 MB</dd></div></dl></dialog>
 <div class="loading-layer" id="loadingLayer" aria-live="polite" hidden><div class="loader-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><strong>Processando o sinal</strong><span>Aplicando o filtro e calculando a FFT…</span></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js?v=20261108-layout3" defer></script>
+<script src="/static/app.js?v=20261123-dynamic-fft" defer></script>
 </body></html>

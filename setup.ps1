@@ -1,3 +1,5 @@
+# Prepara o ambiente virtual e instala as versões das bibliotecas listadas em requirements.txt.
+# Se o Python do runtime não existir neste computador, usa o comando python disponível no PATH.
 $runtimePython = "C:\Users\Renato\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
 if (-not (Test-Path -LiteralPath $runtimePython)) {
     $runtimePython = "python"

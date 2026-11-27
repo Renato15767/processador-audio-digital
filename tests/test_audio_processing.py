@@ -15,6 +15,7 @@ def tone(frequency: float, duration: float = 1.0) -> np.ndarray:
     return 0.7 * np.sin(2 * np.pi * frequency * time)
 
 
+# [ARQ-09-FILTROS] Um tom conhecido permite verificar a atenuação pela energia RMS.
 def test_lowpass_fir_reduces_high_frequency_tone() -> None:
     source = tone(6_000)
     config = FilterConfig("lowpass", "FIR", 1_000, None, 64)

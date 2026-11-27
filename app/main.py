@@ -32,11 +32,13 @@ from app.config import (
     STATIC_DIR,
     ensure_data_directories,
 )
-from app.database import connect, init_database, row_to_dict
+from app.database import connect, init_database, initialize_local_library, row_to_dict
 
 
+# [ARQ-04] FastAPI coordena a interface, o processamento e a persistência.
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Inicializa pastas e tabelas uma vez no ciclo de abertura da aplicação.
     ensure_data_directories()
     init_database()
     yield
@@ -48,9 +50,11 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+# O mesmo servidor entrega HTML/CSS/JavaScript e os endpoints /api, na porta definida no run.ps1.
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+# Pydantic define os campos recebidos em JSON para salvar configurações.
 class PresetPayload(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     filter_type: str
@@ -70,6 +74,7 @@ def now_iso() -> str:
 
 
 def require_session(value: str) -> str:
+    # Valida o identificador local. Isto não implementa login, senha ou autenticação de usuário.
     if not re.fullmatch(SESSION_PATTERN, value):
         raise HTTPException(status_code=400, detail="Identificador de sessão inválido.")
     return value
@@ -82,6 +87,7 @@ def session_from_header(x_session_id: Annotated[str | None, Header()] = None) ->
 
 
 def serialize_job(row: dict) -> dict:
+    # Retorna URLs da API em vez de expor os caminhos internos dos arquivos no computador.
     job = dict(row)
     job.pop("original_path", None)
     job.pop("processed_path", None)
@@ -100,6 +106,15 @@ def health() -> dict[str, str]:
     return {"status": "ok", "service": "audio-lab"}
 
 
+# [ARQ-05-INICIALIZACAO] A interface obtém a biblioteca persistente antes de consultar o histórico.
+@app.post("/api/library/session")
+def library_session() -> dict[str, str]:
+    # Este aplicativo local usa uma biblioteca persistente, sem contas de usuário.
+    result = initialize_local_library()
+    return {"session_id": result["session_id"]}
+
+
+# [ARQ-04-FILTROS] Fluxo: upload, validação, filtro, WAV/FFT, registro e resposta JSON.
 @app.post("/api/process")
 async def process_audio(
     file: Annotated[UploadFile, File()],
@@ -110,6 +125,7 @@ async def process_audio(
     session_id: Annotated[str, Header(alias="X-Session-ID")],
     cutoff_high: Annotated[float | None, Form()] = None,
 ) -> dict:
+    # A extensão é uma validação inicial; read_audio também verifica o conteúdo do arquivo.
     session_id = require_session(session_id)
     original_name = Path(file.filename or "audio.wav").name
     original_suffix = Path(original_name).suffix.lower()
@@ -124,6 +140,7 @@ async def process_audio(
     processed_path = PROCESSED_DIR / f"{job_id}.wav"
     size = 0
     try:
+        # Recebe em blocos de 1 MB e interrompe o upload se ultrapassar os 30 MB permitidos.
         with original_path.open("wb") as output:
             while chunk := await file.read(1024 * 1024):
                 size += len(chunk)
@@ -134,20 +151,24 @@ async def process_audio(
                     )
                 output.write(chunk)
 
-        sample_rate, original, metadata = read_audio(original_path)
+        # Decodifica para um array NumPy e reúne os parâmetros em uma configuração imutável.
+        sample_rate, original, metadata = read_audio(original_path) # lê e decodifica o arquivo.
         config = FilterConfig(
             filter_type=filter_type,
             implementation=implementation.upper(),
             cutoff_low=cutoff_low,
             cutoff_high=cutoff_high,
             order=order,
-        )
+        ) # reúne as escolhas do usuário.
+        # Mede apenas a aplicação do filtro, não o upload nem a requisição completa.
         started = time.perf_counter()
-        processed = apply_filter(original, sample_rate, config)
-        processing_ms = (time.perf_counter() - started) * 1000.0
-        write_wav(processed_path, sample_rate, processed)
+        processed = apply_filter(original, sample_rate, config) # recebe as amostras e aplica o filtro.
+        processing_ms = (time.perf_counter() - started) * 1000.0 #
+        # Salva o áudio no disco e calcula os dados que o navegador desenhará na FFT.
+        write_wav(processed_path, sample_rate, processed) #
         spectrum = spectrum_comparison(original, processed, sample_rate)
 
+        # duration_seconds é o tempo da música; processing_ms é o tempo de cálculo do filtro.
         record = {
             "id": job_id,
             "session_id": session_id,
@@ -164,8 +185,9 @@ async def process_audio(
             "duration_seconds": round(metadata.duration_seconds, 3),
             "processing_ms": round(processing_ms, 2),
             "created_at": now_iso(),
-        }
-        with connect() as connection:
+        } # o dicionário record, com os dados do experimento.
+        # A consulta parametrizada mantém os valores separados do comando SQL.
+        with connect() as connection: # a conexão e o INSERT INTO process_jobs
             connection.execute(
                 """
                 INSERT INTO process_jobs (
@@ -180,11 +202,13 @@ async def process_audio(
                 """,
                 record,
             )
-        return {"job": serialize_job(record), "spectrum": spectrum}
-    except HTTPException:
+        # O cliente recebe metadados, URLs para reprodução/download e as duas curvas da FFT.
+        return {"job": serialize_job(record), "spectrum": spectrum} #
+    except HTTPException: #
         original_path.unlink(missing_ok=True)
         processed_path.unlink(missing_ok=True)
         raise
+    # Converte erros do processamento para HTTP e remove arquivos incompletos.
     except AudioValidationError as exc:
         original_path.unlink(missing_ok=True)
         processed_path.unlink(missing_ok=True)
@@ -194,9 +218,10 @@ async def process_audio(
         processed_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Falha inesperada ao processar o áudio.") from exc
     finally:
-        await file.close()
+        await file.close() # fecha arquivo
 
 
+# [ARQ-07-API] Reutiliza o fluxo de upload, mas aplica uma lista ordenada de efeitos.
 @app.post("/api/guitar/process")
 async def process_guitar_audio(
     file: Annotated[UploadFile, File()],
@@ -209,7 +234,7 @@ async def process_guitar_audio(
     if original_suffix not in {".wav", ".mp3"}:
         raise HTTPException(status_code=415, detail="Para a aba Guitarra use WAV ou MP3.")
     try:
-        effects_config = json.loads(effects)
+        effects_config = json.loads(effects) #
         validate_guitar_effects(effects_config)
     except (json.JSONDecodeError, TypeError) as exc:
         raise HTTPException(status_code=422, detail="A configuração dos efeitos é inválida.") from exc
@@ -229,6 +254,7 @@ async def process_guitar_audio(
                 output.write(chunk)
         sample_rate, original, metadata = read_audio(input_path)
         started = time.perf_counter()
+        # O processamento acontece no servidor depois do envio; não é um pedal em tempo real.
         processed = apply_guitar_effects(original, sample_rate, effects_config)
         processing_ms = (time.perf_counter() - started) * 1000.0
         write_wav(processed_path, sample_rate, processed)
@@ -280,6 +306,7 @@ async def process_guitar_audio(
         processed_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Falha inesperada ao aplicar os efeitos de guitarra.") from exc
     finally:
+        # Na guitarra, a entrada é temporária; o histórico conserva o resultado processado.
         input_path.unlink(missing_ok=True)
         await file.close()
 
@@ -301,6 +328,7 @@ def get_guitar_audio(job_id: str, session_id: Annotated[str, Query()]) -> FileRe
     return FileResponse(path, media_type="audio/wav", filename=f"{stem}-guitarra.wav")
 
 
+# O histórico de guitarra também filtra por session_id e limita a lista aos 50 registros recentes.
 @app.get("/api/guitar/history")
 def list_guitar_history(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
     session_id = require_session(session_id)
@@ -403,6 +431,7 @@ def delete_guitar_preset(preset_id: str, session_id: str = Header(alias="X-Sessi
     return {"deleted": True}
 
 
+# [ARQ-05-API] O identificador seleciona a biblioteca local compartilhada entre os navegadores.
 @app.get("/api/history")
 def list_history(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
     session_id = require_session(session_id)
@@ -414,6 +443,7 @@ def list_history(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
     return [serialize_job(dict(row)) for row in rows]
 
 
+# A reprodução/download busca o arquivo associado ao registro e à sessão informados.
 @app.get("/api/history/{job_id}/audio/{kind}")
 def get_audio(
     job_id: str,
@@ -471,6 +501,7 @@ def list_presets(session_id: str = Header(alias="X-Session-ID")) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+# Um preset guarda parâmetros, não uma cópia do áudio. O mesmo nome na sessão atualiza a configuração.
 @app.post("/api/presets")
 def save_preset(
     payload: PresetPayload,
