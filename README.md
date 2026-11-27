@@ -1,5 +1,21 @@
 # Processador de áudio digital
 
+## Integrantes
+
+- Renato Minoru Silva Nishikawa — autoria e apresentação do trabalho.
+- João Vitor Dias Mitzuiama — autoria e apresentação do trabalho.
+
+## Repositório
+
+https://github.com/Renato15767/processador-audio-digital
+
+Para obter o código pelo Git:
+
+```powershell
+git clone https://github.com/Renato15767/processador-audio-digital.git
+cd processador-audio-digital
+```
+
 Este projeto nasceu como trabalho da disciplina Projeto em Engenharia da Computação I. A ideia é oferecer uma ferramenta didática para experimentar filtros digitais, comparar o sinal no tempo e na frequência e aplicar efeitos em gravações de guitarra sem depender de um editor de áudio profissional.
 
 Pela interface é possível carregar ou gravar um áudio, escolher o filtro, ajustar as frequências de corte e comparar o resultado com o arquivo original. O sistema mostra as formas de onda e o espectro de frequências, permite ouvir as duas versões, editar trechos e baixar o áudio processado.
@@ -52,6 +68,22 @@ Depois inicie a aplicação:
 ```
 
 O sistema ficará disponível em `http://127.0.0.1:8000`.
+
+O ambiente foi validado com Python 3.12. O Node.js é necessário apenas para os testes JavaScript. Nenhuma chave ou senha é exigida. O arquivo `.env.example` documenta a configuração opcional `AUDIO_LAB_DATA_DIR`; o sistema lê essa variável do ambiente e não carrega `.env` automaticamente.
+
+## Banco e documentos da entrega
+
+O SQLite é criado automaticamente ao iniciar o servidor. Para começar com os áudios sintéticos e presets da entrega, execute o restaurador **antes da primeira inicialização**, com o servidor parado:
+
+```powershell
+python banco-de-dados/restaurar.py --modo seed
+```
+
+No ZIP, abra o terminal em `codigo-fonte/` e use `python ../banco-de-dados/restaurar.py --modo seed`. O restaurador se recusa a substituir um banco existente. Consulte `banco-de-dados/instrucoes-banco.md` (na pasta ao lado de `codigo-fonte/` no ZIP) para criação vazia, restauração SQL e cópia integral de dados.
+
+Os scripts `schema.sql`, `seed.sql` e `backup.sql` e o diagrama ER acompanham a entrega. O seed e o backup contêm somente dados demonstrativos e sons sintéticos; não incluem a biblioteca pessoal do computador de desenvolvimento. O esquema físico atual não declara chaves estrangeiras entre as cinco tabelas.
+
+As referências em ABNT estão em `referencias/referencias-abnt.pdf`, com links em `referencias/links-consultados.md`. O artigo final e o manual ficam em `documentacao/`. No ZIP, essas pastas ficam ao lado de `codigo-fonte/`; no Git, ficam na raiz do repositório.
 
 Para encerrar, pressione **Ctrl+C** no terminal do servidor. Para abrir novamente, execute `./run.ps1` na pasta do projeto. Após atualizar os arquivos, use **Ctrl+F5** no navegador para carregar a interface mais recente. O processamento da guitarra ocorre após a gravação ou importação, sem monitoramento dos efeitos em tempo real.
 

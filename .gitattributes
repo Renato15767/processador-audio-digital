@@ -1,0 +1,7 @@
+* text=auto
+*.sql text eol=lf
+*.md text eol=lf
+*.wav binary
+*.png binary
+*.pdf binary
+*.docx binary

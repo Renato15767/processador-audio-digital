@@ -1,0 +1,48 @@
+SISTEMA WEB DE ÁUDIO - SIGNAL FORGE
+Turma: 8Comp
+Dupla: Renato Minoru Silva Nishikawa e João Vitor Dias Mitzuiama
+Professor: Hélio Esperidião
+Univap - Projeto em Engenharia da Computação I
+Entrega preparada em 27/11/2026.
+
+ESTRUTURA DO ZIP
+codigo-fonte/       Aplicação completa, testes, scripts e README.
+banco-de-dados/     Esquema, seed, dump demonstrativo, WAVs sintéticos,
+                   restaurador, diagrama ER em PNG/PDF e instruções.
+referencias/        Referências em ABNT e links consultados.
+documentacao/       Artigo final em DOCX/PDF e manual de instalação e uso.
+
+INÍCIO RÁPIDO NO WINDOWS
+1. Extraia o ZIP inteiro; não execute os arquivos dentro do compactador.
+2. Abra o PowerShell dentro de codigo-fonte/.
+3. Execute ./setup.ps1 (Python 3.12 e internet para instalar dependências).
+4. Opcional, antes de iniciar pela primeira vez:
+   python ../banco-de-dados/restaurar.py --modo seed
+5. Execute ./run.ps1.
+6. Abra http://127.0.0.1:8000/ no navegador. Não há login ou senha.
+7. Ctrl+C encerra o servidor.
+
+O banco vazio também é criado automaticamente ao iniciar o aplicativo.
+O seed inclui dois experimentos de filtros, um de guitarra e dois presets.
+Os WAVs demonstrativos são sintéticos; não são gravações de músicas comerciais.
+O backup.sql é um dump completo desses dados demonstrativos, não dos dados
+pessoais dos autores. Consulte as instruções do banco antes de restaurar.
+
+CONFIGURAÇÃO
+Não é necessário criar .env. O .env.example documenta uma variável opcional.
+O aplicativo lê AUDIO_LAB_DATA_DIR do ambiente; não carrega .env automaticamente.
+Não há chaves de API ou serviços externos necessários ao processamento local.
+
+GITHUB
+https://github.com/Renato15767/processador-audio-digital
+Repositório público, com histórico de commits visível.
+No clone Git, app/, tests/ e README ficam diretamente na raiz, junto das
+pastas de banco e documentos. Portanto, o comando de seed no clone é:
+python banco-de-dados/restaurar.py --modo seed
+
+OBSERVAÇÕES
+Não foram incluídos .git, ambiente virtual, caches, arquivos .env reais,
+configurações de IDE, músicas pessoais nem a biblioteca de dados do computador.
+As dependências podem ser reinstaladas a partir de requirements.txt.
+Os testes estão incluídos. O Node.js é opcional e usado nos testes JavaScript.
+Vídeos e slides são entregas separadas; os vídeos não estão neste ZIP.
